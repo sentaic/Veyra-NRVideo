@@ -147,6 +147,16 @@ target_compile_features(veyra_edid_peak_tests PRIVATE cxx_std_20)
 target_include_directories(veyra_edid_peak_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(veyra_edid_peak_tests PRIVATE /utf-8)
 
+# Intra-frame parallel SIMD Baseline JPEG -> NV12 decoder unit tests & benchmark.
+add_executable(veyra_fast_mjpeg_tests
+  tests/unit/FastMjpegDecoderTests.cpp
+  src/source/FastMjpegDecoder.cpp
+)
+veyra_apply_warnings(veyra_fast_mjpeg_tests)
+target_compile_features(veyra_fast_mjpeg_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_fast_mjpeg_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(veyra_fast_mjpeg_tests PRIVATE /utf-8)
+
 # Custom: CM v2.9 / v4.0 trim decoding and CB1's Adaptive HDR Mapping table. Both
 # are pure arithmetic on values the pipeline already carries, so they can be checked
 # offline without a GPU or a Dolby Vision parser.
@@ -968,6 +978,7 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
     src/source/AverMediaVendorAudio.cpp
     src/source/AverMediaAudioCarrier.cpp
     src/source/CaptureCompressedDecoder.cpp
+    src/source/FastMjpegDecoder.cpp
     src/source/WasapiAudioInput.cpp
     src/source/MagewellCapture.cpp
   )

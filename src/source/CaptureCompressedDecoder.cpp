@@ -21,6 +21,8 @@ extern "C" {
 #include "veyra/pipeline/FramePacket.h"
 #include "veyra/pipeline/ColorMetadata.h"
 #include "veyra/source/CaptureColorOverride.h"
+#include "veyra/source/FastMjpegDecoder.h"
+#include <windows.h>
 
 namespace veyra::source {
 
@@ -70,6 +72,12 @@ struct CaptureCompressedDecoder::Impl {
     CaptureCodec codec = CaptureCodec::None;
     unsigned width = 0, height = 0;
     media::FFmpegVideoDecoder decoder;
+    std::unique_ptr<FastMjpegDecoder> fastMjpeg;
+    unsigned fastMjpegThreads = 0;
+    bool fastMjpegEnabled = false;
+    bool fastMjpegUsed = false;
+    bool fastMjpegFallbackLogged = false;
+    AVPacket* reusablePacket = nullptr;
     AVCodecParameters* parameters = nullptr;
     SwsContext* sws = nullptr;
     bool nativeSoftwareExtent = false;
@@ -142,7 +150,10 @@ struct CaptureCompressedDecoder::Impl {
     void close()
     {
         if (sws) { sws_freeContext(sws); sws = nullptr; }
+        if (reusablePacket) { av_packet_free(&reusablePacket); reusablePacket = nullptr; }
         if (parameters) { avcodec_parameters_free(&parameters); parameters = nullptr; }
+        fastMjpeg.reset();
+        fastMjpegEnabled = fastMjpegUsed = fastMjpegFallbackLogged = false;
         decoder.close();
         codec = CaptureCodec::None;
         width = height = 0;
@@ -302,6 +313,10 @@ bool CaptureCompressedDecoder::open(CaptureCodec codec, unsigned width, unsigned
         p.close();
         return false;
     }
+    if (codec == CaptureCodec::Mjpeg && GetEnvironmentVariableW(L"VEYRA_TEST_MJPEG_FFMPEG", nullptr, 0) == 0) {
+        p.fastMjpeg = std::make_unique<FastMjpegDecoder>(p.fastMjpegThreads);
+        p.fastMjpegEnabled = true;
+    }
     log::info("capture-decode", std::format(
         "compressed decoder opened codec={} {}x{} backend={} extradataBytes={}",
         captureCodecKey(codec), width, height, backendName(), extradataBytes));
@@ -329,25 +344,71 @@ bool CaptureCompressedDecoder::decode(const uint8_t* data, size_t bytes, int64_t
         const double ms = std::chrono::duration<double, std::milli>(to - from).count();
         value = value > 0 ? value * 0.95 + ms * 0.05 : ms;
     };
+    if (!receiveOnly && p.fastMjpegEnabled && p.fastMjpeg &&
+        nv12Target->format == AV_PIX_FMT_NV12 &&
+        nv12Target->width == int(p.width) && nv12Target->height == int(p.height) &&
+        nv12Target->data[0] && nv12Target->data[1]) {
+        FastMjpegTarget fastTarget{};
+        fastTarget.yPlane = nv12Target->data[0];
+        fastTarget.yStride = nv12Target->linesize[0];
+        fastTarget.uvPlane = nv12Target->data[1];
+        fastTarget.uvStride = nv12Target->linesize[1];
+        fastTarget.width = p.width;
+        fastTarget.height = p.height;
+        auto* upload = pipeline::captureUploadFrame(nv12Target);
+        if (upload && upload->pixelBytes == 1) {
+            fastTarget.proxy = upload->proxy;
+            fastTarget.proxyWidth = pipeline::CaptureUploadFrame::kProxyWidth;
+            fastTarget.proxyHeight = pipeline::CaptureUploadFrame::kProxyHeight;
+        }
+        if (p.fastMjpeg->decodeToNv12(data, bytes, fastTarget)) {
+            if (upload && upload->pixelBytes == 1) upload->proxyValid = true;
+            nv12Target->pts = pts100ns;
+            nv12Target->best_effort_timestamp = pts100ns;
+            nv12Target->pkt_dts = AV_NOPTS_VALUE;
+            nv12Target->duration = 0;
+            nv12Target->time_base = { 1, 10000000 };
+            nv12Target->flags = 0;
+            nv12Target->colorspace = AVCOL_SPC_UNSPECIFIED;
+            nv12Target->color_primaries = AVCOL_PRI_UNSPECIFIED;
+            nv12Target->color_trc = AVCOL_TRC_UNSPECIFIED;
+            nv12Target->color_range = AVCOL_RANGE_JPEG;
+            const auto done = std::chrono::steady_clock::now();
+            average(p.decodeMs, started, done);
+            p.convertMs = 0;
+            p.fastMjpegUsed = true;
+            *out = nv12Target;
+            hardware = false;
+            ++p.frames;
+            p.error.clear();
+            return true;
+        }
+        if (!p.fastMjpegFallbackLogged) {
+            p.fastMjpegFallbackLogged = true;
+            log::info("capture-decode", "fast MJPEG path declined frame format; falling back to FFmpeg mjpegdec");
+        }
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!receiveOnly) {
-            AVPacket* packet = av_packet_alloc();
-            if (packet == nullptr) {
-                p.error = "av_packet_alloc failed";
-                ++p.failures;
-                return false;
+            if (p.reusablePacket == nullptr) {
+                p.reusablePacket = av_packet_alloc();
+                if (p.reusablePacket == nullptr) {
+                    p.error = "av_packet_alloc failed";
+                    ++p.failures;
+                    return false;
+                }
             }
-            if (av_new_packet(packet, int(bytes)) < 0) {
-                av_packet_free(&packet);
+            av_packet_unref(p.reusablePacket);
+            if (av_new_packet(p.reusablePacket, int(bytes)) < 0) {
                 p.error = "av_new_packet failed";
                 ++p.failures;
                 return false;
             }
-            std::memcpy(packet->data, data, bytes);
-            packet->pts = pts100ns;
-            packet->dts = AV_NOPTS_VALUE; // capture PTS is not decode order for B frames
-            const bool sent = p.decoder.sendPacket(packet);
-            av_packet_free(&packet);
+            std::memcpy(p.reusablePacket->data, data, bytes);
+            p.reusablePacket->pts = pts100ns;
+            p.reusablePacket->dts = AV_NOPTS_VALUE; // capture PTS is not decode order for B frames
+            const bool sent = p.decoder.sendPacket(p.reusablePacket);
+            av_packet_unref(p.reusablePacket);
             if (!sent) {
                 p.error = "decoder rejected the compressed payload";
                 ++p.failures;
@@ -427,6 +488,10 @@ void CaptureCompressedDecoder::recoverAtKeyframe() { p_->decoder.recoverAtKeyfra
 const char* CaptureCompressedDecoder::backendName() const
 {
     if (p_->hardware) return p_->decoder.decodePathName();
+    if (p_->fastMjpegEnabled && p_->fastMjpeg) {
+        if (p_->fastMjpegUsed) return p_->fastMjpeg->lastDecodeWasParallel() ? "fast-mjpeg-parallel" : "fast-mjpeg";
+        return p_->fastMjpeg->maxWorkers() > 1 ? "fast-mjpeg-parallel" : "fast-mjpeg";
+    }
     if (p_->hardwareRequested) return p_->preferredD3D11 ? "software(after d3d11va)" : "software(after d3d12va)";
     return p_->decoder.opened() ? "software" : "none";
 }
@@ -439,6 +504,9 @@ double CaptureCompressedDecoder::convertMsAverage() const { return p_->convertMs
 void CaptureCompressedDecoder::close() { p_->close(); }
 void CaptureCompressedDecoder::setStreamProfile(bool enabled) { p_->stream = enabled; }
 void CaptureCompressedDecoder::setPreferD3D11VA(bool enabled) { p_->preferD3D11VA = enabled; }
+void CaptureCompressedDecoder::setFastMjpegThreads(unsigned threads) { p_->fastMjpegThreads = threads; }
+bool CaptureCompressedDecoder::fastMjpegActive() const { return p_->fastMjpegEnabled && p_->fastMjpegUsed; }
+bool CaptureCompressedDecoder::fastMjpegParallel() const { return p_->fastMjpegEnabled && p_->fastMjpeg && p_->fastMjpeg->lastDecodeWasParallel(); }
 bool CaptureCompressedDecoder::hardwareSurface(pipeline::HardwareSurfaceInput& out) const
 {
     const auto& view = p_->decoder.hardwareSurface();

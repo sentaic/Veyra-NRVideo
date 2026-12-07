@@ -53,6 +53,11 @@ public:
     // Streaming sources may prefer D3D11VA for H.264 as well (resolved through
     // HardwareMode::D3D11Retained so queued GPU frames hold leased surfaces).
     void setPreferD3D11VA(bool enabled);
+    // Optional intra-frame worker thread budget for FastMjpegDecoder
+    // (0 = automatic up to 8 threads; 1 = single-thread fast path).
+    void setFastMjpegThreads(unsigned threads);
+    bool fastMjpegActive() const;
+    bool fastMjpegParallel() const;
     // Xbox targets begin with an estimate. In this mode the decoder can resize
     // an owned CPU target to the actual coded dimensions after the first frame.
     void preserveSoftwareStreamExtent(bool enabled);

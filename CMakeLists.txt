@@ -1815,6 +1815,20 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${VEYRA_LIBDOVI_RUNTIME}" "$<TARGET_FILE_DIR:veyra_qml_ui>")
     add_dependencies(veyra_qml_ui veyra_libdovi_runtime)
   endif()
+  if(OPENSSL_INCLUDE_DIR)
+    get_filename_component(_veyra_openssl_prefix "${OPENSSL_INCLUDE_DIR}" DIRECTORY)
+    set(_veyra_openssl_dlls)
+    foreach(_ossl_dll libcrypto-3-x64.dll libssl-3-x64.dll)
+      if(EXISTS "${_veyra_openssl_prefix}/bin/${_ossl_dll}")
+        list(APPEND _veyra_openssl_dlls "${_veyra_openssl_prefix}/bin/${_ossl_dll}")
+      endif()
+    endforeach()
+    if(_veyra_openssl_dlls)
+      add_custom_target(veyra_openssl_runtime ALL
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_veyra_openssl_dlls} "$<TARGET_FILE_DIR:veyra_qml_ui>")
+      add_dependencies(veyra_qml_ui veyra_openssl_runtime)
+    endif()
+  endif()
   # The QML copy is its own always-run step rather than a POST_BUILD of the link:
   # its two long E:/项目 paths on the link statement pushed that command past
   # CMake's response-file threshold, and link.exe reads response files in the

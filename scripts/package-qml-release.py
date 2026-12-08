@@ -66,6 +66,8 @@ ALLOWED_UNSIGNED_FILES = {
     'dolby_vision.dll',
     'dovi.dll',
     'libdovi.dll',
+    'libcrypto-3-x64.dll',
+    'libssl-3-x64.dll',
     'runtime/magewell/LibMWCapture.dll',
     'runtime/experimental/nr-ampere/nvngx_dlssnr.dll',
     'runtime/amd-nr/LmxxfNrRuntime.dll',
@@ -370,6 +372,13 @@ def main():
             copy(ffmpeg / 'share/ffmpeg' / source,'licenses/' + target)
     if not (stage / 'dav1d.dll').is_file():
         copy(ffmpeg / 'bin/dav1d.dll', 'dav1d.dll')
+    ossl_inc = re.search(r'^OPENSSL_INCLUDE_DIR:[^=]+=(.+)$', cache, re.M)
+    ossl_bin = (Path(ossl_inc.group(1)).parent / 'bin') if ossl_inc else None
+    for ossl_dll in ('libcrypto-3-x64.dll', 'libssl-3-x64.dll'):
+        if (args.build / ossl_dll).is_file():
+            copy(args.build / ossl_dll, ossl_dll)
+        elif ossl_bin and (ossl_bin / ossl_dll).is_file():
+            copy(ossl_bin / ossl_dll, ossl_dll)
 
     # These are the pinned, already approved runtime identities, including kernels.
     lock = json.loads(lock_path.read_text(encoding='utf8'))

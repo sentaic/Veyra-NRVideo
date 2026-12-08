@@ -1990,8 +1990,10 @@ bool CaptureCardSource::configureDevice(const SourceOpenDesc& desc) {
     AM_MEDIA_TYPE connected{};
     if(compressedPath){
         ComPtr<IPin> input,output;
-        const auto bufferPolicy=static_cast<CaptureBufferMode>(p.bufferMode);
-        const long compressedBuffers=bufferPolicy==CaptureBufferMode::DriverDefault?4:2;
+        // SampleCB copies the compressed JPEG/H.264 payload immediately and recycles
+        // the sample to usbvideo.sys, so 4 DirectShow allocator buffers add zero frame
+        // latency while preventing USB UVC bulk buffer starvation under kernel jitter.
+        const long compressedBuffers=4;
         hr=createCompressedCaptureSink(*native,timedCaptureDelivery([&p](double time,IMediaSample* sample){return p.SampleCB(time,sample);}),p.grabFilter,input,compressedBuffers);
         if(SUCCEEDED(hr))hr=p.graph->AddFilter(p.grabFilter.Get(),L"Compressed frame mailbox");
         if(SUCCEEDED(hr))output=formatPin;

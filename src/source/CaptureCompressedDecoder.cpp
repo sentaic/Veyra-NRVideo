@@ -74,8 +74,7 @@ struct CaptureCompressedDecoder::Impl {
     media::FFmpegVideoDecoder decoder;
     std::unique_ptr<FastMjpegDecoder> fastMjpeg;
     unsigned fastMjpegThreads = 0;
-    bool fastMjpegEnabled = false;
-    bool fastMjpegUsed = false;
+    bool lastFrameFastMjpeg = false;
     bool fastMjpegFallbackLogged = false;
     AVPacket* reusablePacket = nullptr;
     AVCodecParameters* parameters = nullptr;
@@ -153,7 +152,7 @@ struct CaptureCompressedDecoder::Impl {
         if (reusablePacket) { av_packet_free(&reusablePacket); reusablePacket = nullptr; }
         if (parameters) { avcodec_parameters_free(&parameters); parameters = nullptr; }
         fastMjpeg.reset();
-        fastMjpegEnabled = fastMjpegUsed = fastMjpegFallbackLogged = false;
+        lastFrameFastMjpeg = fastMjpegFallbackLogged = false;
         decoder.close();
         codec = CaptureCodec::None;
         width = height = 0;
@@ -315,7 +314,6 @@ bool CaptureCompressedDecoder::open(CaptureCodec codec, unsigned width, unsigned
     }
     if (codec == CaptureCodec::Mjpeg && GetEnvironmentVariableW(L"VEYRA_TEST_MJPEG_FFMPEG", nullptr, 0) == 0) {
         p.fastMjpeg = std::make_unique<FastMjpegDecoder>(p.fastMjpegThreads);
-        p.fastMjpegEnabled = true;
     }
     log::info("capture-decode", std::format(
         "compressed decoder opened codec={} {}x{} backend={} extradataBytes={}",
@@ -344,7 +342,7 @@ bool CaptureCompressedDecoder::decode(const uint8_t* data, size_t bytes, int64_t
         const double ms = std::chrono::duration<double, std::milli>(to - from).count();
         value = value > 0 ? value * 0.95 + ms * 0.05 : ms;
     };
-    if (!receiveOnly && p.fastMjpegEnabled && p.fastMjpeg &&
+    if (!receiveOnly && p.fastMjpeg &&
         nv12Target->format == AV_PIX_FMT_NV12 &&
         nv12Target->width == int(p.width) && nv12Target->height == int(p.height) &&
         nv12Target->data[0] && nv12Target->data[1]) {
@@ -376,7 +374,7 @@ bool CaptureCompressedDecoder::decode(const uint8_t* data, size_t bytes, int64_t
             const auto done = std::chrono::steady_clock::now();
             average(p.decodeMs, started, done);
             p.convertMs = 0;
-            p.fastMjpegUsed = true;
+            p.lastFrameFastMjpeg = true;
             *out = nv12Target;
             hardware = false;
             ++p.frames;
@@ -465,6 +463,7 @@ bool CaptureCompressedDecoder::decode(const uint8_t* data, size_t bytes, int64_t
         }
         const auto decoded = std::chrono::steady_clock::now();
         if (!p.convertToNv12(*frame, nv12Target)) return false;
+        p.lastFrameFastMjpeg = false;
         average(p.decodeMs, started, decoded);
         average(p.convertMs, decoded, std::chrono::steady_clock::now());
         *out = nv12Target;
@@ -488,9 +487,10 @@ void CaptureCompressedDecoder::recoverAtKeyframe() { p_->decoder.recoverAtKeyfra
 const char* CaptureCompressedDecoder::backendName() const
 {
     if (p_->hardware) return p_->decoder.decodePathName();
-    if (p_->fastMjpegEnabled && p_->fastMjpeg) {
-        if (p_->fastMjpegUsed) return p_->fastMjpeg->lastDecodeWasParallel() ? "fast-mjpeg-parallel" : "fast-mjpeg";
-        return p_->fastMjpeg->maxWorkers() > 1 ? "fast-mjpeg-parallel" : "fast-mjpeg";
+    if (p_->codec == CaptureCodec::Mjpeg) {
+        if (!p_->frames) return "pending";
+        if (!fastMjpegActive()) return "ffmpeg-mjpeg";
+        return fastMjpegParallel() ? "fast-mjpeg-parallel" : "fast-mjpeg";
     }
     if (p_->hardwareRequested) return p_->preferredD3D11 ? "software(after d3d11va)" : "software(after d3d12va)";
     return p_->decoder.opened() ? "software" : "none";
@@ -505,8 +505,8 @@ void CaptureCompressedDecoder::close() { p_->close(); }
 void CaptureCompressedDecoder::setStreamProfile(bool enabled) { p_->stream = enabled; }
 void CaptureCompressedDecoder::setPreferD3D11VA(bool enabled) { p_->preferD3D11VA = enabled; }
 void CaptureCompressedDecoder::setFastMjpegThreads(unsigned threads) { p_->fastMjpegThreads = threads; }
-bool CaptureCompressedDecoder::fastMjpegActive() const { return p_->fastMjpegEnabled && p_->fastMjpegUsed; }
-bool CaptureCompressedDecoder::fastMjpegParallel() const { return p_->fastMjpegEnabled && p_->fastMjpeg && p_->fastMjpeg->lastDecodeWasParallel(); }
+bool CaptureCompressedDecoder::fastMjpegActive() const { return p_->lastFrameFastMjpeg; }
+bool CaptureCompressedDecoder::fastMjpegParallel() const { return fastMjpegActive() && p_->fastMjpeg->lastDecodeWasParallel(); }
 bool CaptureCompressedDecoder::hardwareSurface(pipeline::HardwareSurfaceInput& out) const
 {
     const auto& view = p_->decoder.hardwareSurface();

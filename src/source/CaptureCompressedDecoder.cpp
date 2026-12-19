@@ -371,7 +371,9 @@ bool CaptureCompressedDecoder::decode(const uint8_t* data, size_t bytes, int64_t
             nv12Target->duration = 0;
             nv12Target->time_base = { 1, 10000000 };
             nv12Target->flags = 0;
-            nv12Target->colorspace = AVCOL_SPC_UNSPECIFIED;
+            // The fast path only unpacks JPEG YCbCr. Match mjpegdec's 601
+            // coefficients even for HD frames, including after a fallback.
+            nv12Target->colorspace = AVCOL_SPC_BT470BG;
             nv12Target->color_primaries = AVCOL_PRI_UNSPECIFIED;
             nv12Target->color_trc = AVCOL_TRC_UNSPECIFIED;
             nv12Target->color_range = AVCOL_RANGE_JPEG;

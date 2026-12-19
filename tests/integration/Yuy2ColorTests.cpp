@@ -498,10 +498,13 @@ bool mjpegRange(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& ring,const wc
     pipeline::EnhanceGraph graph(ctx,ring);
     if(!graph.initialize(desc)||!graph.createViews()){av_frame_free(&buffer);return false;}
     pipeline::ColorDescription fallback;fallback.preserveSdrCodeValues=true;
+    // Simulate the HD capture fallback even with this small JPEG fixture.
+    fallback.matrix=pipeline::YuvMatrix::BT709;fallback.matrixAssumed=true;
     int black[2]{};
     bool ok=frame->data[0][0]==16&&!hardware;
     for(unsigned range=0;range<2;++range){
         const auto color=source::resolveCompressedCaptureColor(*frame,fallback,source::effectiveCaptureColorOverride(source::captureColorOverride(1,range),true));
+        if(color.matrix!=pipeline::YuvMatrix::BT601||color.matrixAssumed)ok=false;
         pipeline::EnhanceGraph::FrameOutputs out;sink::RgbaImage image;
         if(!graph.process(frame,range*33.3,true,out,range+1,&color)||
             !sink::readRgba8(ctx,ring,graph.videoFrameResource(out.videoSlot),image)){ok=false;break;}

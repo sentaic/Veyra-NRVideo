@@ -157,6 +157,14 @@ def load_resources(path, language='zh-Hans', *, issues=None):
             database = location(row.get('database'), 'database')
             subtitles = location(row['subtitles'], 'subtitles') if row.get('subtitles') is not None else None
             index = location(row.get('index'), 'index', group=POSTING_FILES) if backend != 'landmark' else None
+            # Converted NPC databases keep the original manifest. Only use a
+            # sidecar if the database itself declares it.
+            if rid == 'npc' and backend == 'landmark' and database is not None and database.is_file():
+                from .npc_native import packed_index_path
+                packed = packed_index_path(database)
+                if packed is not None:
+                    backend = 'compact'
+                    index = location(str(packed), 'index', group=POSTING_FILES)
             track_index = location(row['track_index'], 'track_index', group=TRACK_POSTING_FILES) if row.get('track_index') else None
             references = templates = spectral_templates = None
             if backend in ('police_target', 'police_unified'):
@@ -182,7 +190,7 @@ def load_resources(path, language='zh-Hans', *, issues=None):
             output.append(Resource(rid, database, cfg, backend, subtitles, index, references,
                                    int(row.get('priority', 0)), str(row.get('revision', '')),
                                    conversations, police_metadata, templates, spectral_templates, track_index))
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             if issues is None:
                 raise
             issues.append(dict(channel=rid, message=str(exc)))

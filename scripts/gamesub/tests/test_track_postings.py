@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 import hashlib
 import json
@@ -23,7 +24,7 @@ class ExactTrackPostingsTest(unittest.TestCase):
         cfg = self.cfg = Config(max_postings=2)
         self.db = self.root/'tracks.sqlite'
         old = self.root/'old.sqlite'
-        with sqlite3.connect(old) as db:
+        with closing(sqlite3.connect(old)) as db, db:
             db.executescript('CREATE TABLE meta(key,value); CREATE TABLE tracks(n,id,title,duration);'
                 'CREATE TABLE fp(h,n,t,PRIMARY KEY(h,n,t)) WITHOUT ROWID;')
             db.execute("INSERT INTO meta VALUES('fingerprint',?)", (cfg.signature(),))
@@ -32,7 +33,7 @@ class ExactTrackPostingsTest(unittest.TestCase):
             # expected-track police rescue. h=5 has more hits in that group.
             db.executemany('INSERT INTO fp VALUES(?,?,?)',
                            [(2,1,1),(2,3,2),(2,6,3),(5,3,1),(5,3,2),(5,3,3),(9,6,3)])
-            with sqlite3.connect(self.db) as small:
+            with closing(sqlite3.connect(self.db)) as small, small:
                 for stmt in db.iterdump():
                     if not (stmt.startswith('CREATE TABLE fp') or stmt.startswith('INSERT INTO "fp"')):
                         small.execute(stmt)

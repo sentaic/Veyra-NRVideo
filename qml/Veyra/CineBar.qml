@@ -26,6 +26,9 @@ Rectangle {
 
     property bool fullscreen: false
     property bool hasTimeline: veyra.timelineSeekable
+    readonly property bool canZapChannel: typeof veyra !== "undefined" && veyra
+        && veyra.sourceKind === "url"
+        && veyra.playlist && veyra.playlist.count > 1 && veyra.playlist.currentIndex >= 0
     // Set by FullscreenBar so upward menus stay within the floating window headroom.
     property real menuBottomLimit: -1
     readonly property bool menuOpen: presetMenu.visible || ccMenu.visible || audioMenu.visible
@@ -392,10 +395,10 @@ Rectangle {
 
                 BarIconBtn {
                     objectName: "cine-prev"
-                    visible: bar.hasTimeline && !bar.narrowWorkspace && !veyra.liveTimeshift.available
+                    visible: ((bar.hasTimeline && !veyra.liveTimeshift.available) || bar.canZapChannel) && !bar.narrowWorkspace
                     implicitWidth: 24; implicitHeight: 24; iconSize: 13
                     glyph: "skipback"
-                    tip: qsTr("上一集")
+                    tip: bar.canZapChannel ? qsTr("上一频道") : qsTr("上一集")
                     onTapped: veyra.playAdjacentTrack(-1)
                 }
 
@@ -424,10 +427,10 @@ Rectangle {
 
                 BarIconBtn {
                     objectName: "cine-next"
-                    visible: bar.hasTimeline && !bar.narrowWorkspace && !veyra.liveTimeshift.available
+                    visible: ((bar.hasTimeline && !veyra.liveTimeshift.available) || bar.canZapChannel) && !bar.narrowWorkspace
                     implicitWidth: 24; implicitHeight: 24; iconSize: 13
                     glyph: "skipfwd"
-                    tip: qsTr("下一集")
+                    tip: bar.canZapChannel ? qsTr("下一频道") : qsTr("下一集")
                     onTapped: veyra.playAdjacentTrack(1)
                 }
 
@@ -721,7 +724,7 @@ Rectangle {
                                                      disabled: !t.usable, checked: t.index === veyra.subtitlePrimary })))
             .concat([{ label: qsTr("加载外部字幕…"), icon: "import", act: "load" },
                      { sep: true }]))
-            .concat([{ label: qsTr("电台/播客字幕"), note: veyra.gameSubStatus || veyra.gameSubDatabaseName,
+            .concat([{ label: qsTr("游戏字幕增强"), note: veyra.gameSubStatus || veyra.gameSubDatabaseName,
                          checked: veyra.gameSubEnabled === true, act: "gamesub" },
                      { label: qsTr("字幕设置…"), note: qsTr("字体、字号、描边、位置、延时"), icon: "type", act: "dlg" },
                      { label: qsTr("实时翻译设置…"), note: qsTr("语音 / 画面文字实时翻译"), icon: "type", act: "translation" }])
@@ -749,7 +752,7 @@ Rectangle {
             ]
             if ((veyra.liveTranslation || null) !== null)
                 list.push({ label: qsTr("实时翻译（画面文字 / 语音）"), icon: "type", checked: veyra.liveTranslation.enabled === true, act: "translation" })
-            list.push({ label: qsTr("电台/播客字幕"), note: veyra.gameSubDatabaseName, icon: "type", checked: veyra.gameSubEnabled === true, act: "gamesub" })
+            list.push({ label: qsTr("游戏字幕增强"), note: veyra.gameSubDatabaseName, icon: "type", checked: veyra.gameSubEnabled === true, act: "gamesub" })
             list.push({ label: qsTr("设置"), icon: "settings", act: "set" })
             list.push({ sep: true })
             if (bar.fullscreen)

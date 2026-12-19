@@ -11,3 +11,6 @@ third_party/lmxxf/*.patch text eol=lf whitespace=-blank-at-eol
 *.mp4 binary
 *.png binary
 *.webp binary
+# Keep DirectMLX byte-identical to upstream, including trailing spaces in the MIT header.
+third_party/directmlx/DirectMLX.h text eol=lf whitespace=-blank-at-eol
+third_party/directmlx/LICENSE text eol=lf

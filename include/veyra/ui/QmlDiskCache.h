@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QString>
+#include <QStringList>
 
 namespace veyra::ui {
 
@@ -17,7 +18,8 @@ namespace veyra::ui {
 struct QmlDiskCacheChoice {
     // Folder for QML_DISK_CACHE_PATH; empty leaves Qt's setting alone.
     QString directory;
-    // First 16 hex digits of the SHA-256 over the module's paths and contents.
+    // First 16 hex digits of the SHA-256 over the paths and contents of the
+    // module's QML, JS and qmldir files (images are not compiled, so not hashed).
     QString digest;
     int files = 0;
     qint64 bytes = 0;
@@ -31,6 +33,7 @@ struct QmlDiskCacheChoice {
 // disableCache: the current QML_DISK_CACHE_PATH and QML_DISABLE_DISK_CACHE,
 // which are respected.
 QmlDiskCacheChoice chooseQmlDiskCache(const QString& moduleDir, const QString& cacheRoot,
-                                      const QByteArray& explicitPath, const QByteArray& disableCache);
+                                      const QByteArray& explicitPath, const QByteArray& disableCache,
+                                      const QStringList& extraDirs = {});
 
 } // namespace veyra::ui

@@ -28,7 +28,9 @@
 #include <memory>
 #include <string>
 
+#include "veyra/engine/GpuOverlay.h"
 #include "veyra/engine/PresentCapture.h"
+#include "veyra/engine/RecordingHud.h"
 
 namespace veyra::engine {
 
@@ -49,6 +51,8 @@ struct RecordingSettings {
     // A GPU that refuses them records without them. Media Foundation encoders ignore both.
     uint32_t multipass=0;
     bool psychoAq=false;
+    std::shared_ptr<RecordingHud> gameSubHud; // legacy manual recording HUD
+    bool includeOverlays=false;  // composite post-enhancement captureOverlays (subtitles + GameSub HUD)
     // Instant replay recorder only.
     uint32_t replaySeconds=60;   // how much the buffer keeps
     uint64_t replayMemoryBytes=0;// memory cap; 0: an eighth of the installed memory, 512 MB to 4 GB
@@ -56,6 +60,7 @@ struct RecordingSettings {
 
 struct RecordingStatus {
     bool active=false;           // recording, or waiting for the first frame
+    bool paused=false;           // still active, but recording time is frozen
     bool failed=false;           // the last recording stopped on an error
     bool finishing=false;        // a file is still being finished in the background
     std::wstring path;           // the file being written, or the last one finished
@@ -85,10 +90,14 @@ public:
     ~LiveRecorder() override;
     LiveRecorder(const LiveRecorder&)=delete;
     LiveRecorder& operator=(const LiveRecorder&)=delete;
+    // Non-owning pointer to EngineController's captureOverlays_ (outlives LiveRecorder).
+    void setOverlays(OverlayStack* overlays);
 
     // Any thread. Checks the folder; the file opens with the next presented frame.
     // Replay recorder: arms the buffer, or applies new settings to it.
     bool start(const RecordingSettings& settings,std::wstring& error);
+    // Manual recording only. Keep the file open without recording the interval.
+    bool setPaused(bool paused);
     // Any thread. The file is finished in the background; a replay buffer is let go.
     void stop(const std::wstring& note={});
     // Replay recorder, any thread: writes what the buffer holds now to a new

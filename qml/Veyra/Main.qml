@@ -255,6 +255,171 @@ Window {
         }
     }
 
+    readonly property var gameSubHudState: ({
+        active: veyra.gameSubEnabled,
+        caption: veyra.gameSubCaption,
+        music: veyra.gameSubMusic,
+        policeStatus: veyra.gameSubPolice.status || null,
+        policeEnabled: Number(veyra.preferences.gameSubPoliceEnabled ?? 1) !== 0,
+        policeDisplayMode: Number(veyra.preferences.gameSubPoliceDisplayMode ?? 1),
+        policePosition: Number(veyra.preferences.gameSubPolicePosition ?? 0) === 1 ? "bottomRight" : "topLeft",
+        timeSeconds: veyra.gameSubPolice.timeSeconds || 0,
+        radioEnabled: Number(veyra.preferences.gameSubRadioEnabled ?? 1) !== 0,
+        npcEnabled: Number(veyra.preferences.gameSubNpcEnabled ?? 1) !== 0,
+        musicSize: Number(veyra.preferences.gameSubLyricsSize ?? 1),
+        musicEnabled: Number(veyra.preferences.gameSubLyricsEnabled ?? 1) !== 0,
+        musicPosition: ["right","left","top","bottom"][Number(veyra.preferences.gameSubLyricsPosition ?? 0)] || "right",
+        displayMode: veyra.gameSubDisplayMode,
+        size: Number(veyra.preferences.gameSubSize ?? 1),
+        position: ["belowOfficial","top","aboveOfficial"][Number(veyra.preferences.gameSubPosition ?? 0)],
+        reducedMotion: veyra.reducedMotion
+    })
+    readonly property bool gameSubDisplayActive: root.visible && root.visibility !== Window.Minimized
+        && root.shownPage === root.page && veyra.hasSource === true
+        && ["min","pro","node"].indexOf(root.page) >= 0
+        && !root.onboardingActive && veyra.gameSubEnabled === true
+    readonly property bool recordOverlaysEnabled: veyra.preferences?.recordGameSubHud !== false
+    readonly property bool virtualCamOverlaysEnabled: veyra.preferences?.virtualCameraSubtitles !== false
+    readonly property bool gameSubCaptureActive: veyra.gameSubEnabled === true
+        && (veyra.recordingState?.includeGameSubHud === true
+            || (veyra.recordingState?.active === true && recordOverlaysEnabled)
+            || (veyra.replayEnabled === true && recordOverlaysEnabled)
+            || (veyra.virtualCameraEnabled === true && virtualCamOverlaysEnabled))
+
+    // In-swapchain GPU HUD state controller (zero external HWND, zero duplicate QML engine).
+    QtObject {
+        id: videoOverlayController
+        objectName: "videoOverlayController"
+        property bool ready: false
+        property bool displaySyncQueued: false
+        property bool captureSyncQueued: false
+        property bool lastDisplayActive: false
+        property bool lastCaptureActive: false
+        property string lastLayoutKey: ""
+        property int layoutRevision: 0
+        property var layoutData: ({videoRect:Qt.rect(0,0,0,0),captionRect:Qt.rect(0,0,0,0),fontPx:0})
+        readonly property real pixelRatio: root.Screen.devicePixelRatio || 1
+        readonly property real viewportWidth: Math.max(1, videoHost.width)
+        readonly property real viewportHeight: Math.max(1, videoHost.height)
+        readonly property int bottomInset: Number(veyra.subtitleBottomInset || 0)
+        readonly property var gameSubDisplayState: buildDisplayState(root.gameSubDisplayActive)
+
+        function buildDisplayState(active) {
+            return Object.assign({}, root.gameSubHudState, {
+                active: active,
+                layout: layoutData,
+                bottomInset: bottomInset,
+                pixelRatio: pixelRatio,
+                viewportWidth: viewportWidth,
+                viewportHeight: viewportHeight
+            })
+        }
+        function layoutCacheKey() {
+            const outSummary = String(veyra.outputSummary || "")
+            const outDims = String(veyra.outputWidth || 0) + "x" + String(veyra.outputHeight || 0)
+            const srcDims = String(veyra.sourceWidth || 0) + "x" + String(veyra.sourceHeight || 0)
+            return viewportWidth + "|" + viewportHeight + "|" + pixelRatio + "|" + outSummary
+                + "|" + outDims + "|" + srcDims + "|" + bottomInset + "|" + layoutRevision
+        }
+        function updateLayout() {
+            if (!root.gameSubDisplayActive) return false
+            const key = layoutCacheKey()
+            if (key === lastLayoutKey) return false
+            lastLayoutKey = key
+            layoutData = veyra.videoOverlayLayout(viewportWidth, viewportHeight, pixelRatio)
+            return true
+        }
+        function scheduleDisplaySync() {
+            if (!ready || displaySyncQueued) return
+            if (!root.gameSubDisplayActive && !lastDisplayActive) return
+            displaySyncQueued = true
+            Qt.callLater(flushDisplayHud)
+        }
+        function flushDisplayHud() {
+            displaySyncQueued = false
+            if (!root.gameSubDisplayActive) {
+                if (lastDisplayActive) {
+                    lastDisplayActive = false
+                    if (typeof veyra.updateDisplayHud === "function")
+                        veyra.updateDisplayHud(buildDisplayState(false))
+                }
+                return
+            }
+            updateLayout()
+            lastDisplayActive = true
+            if (typeof veyra.updateDisplayHud === "function")
+                veyra.updateDisplayHud(buildDisplayState(true))
+        }
+        function scheduleCaptureSync() {
+            if (!ready || captureSyncQueued) return
+            if (!root.gameSubCaptureActive && !lastCaptureActive) return
+            captureSyncQueued = true
+            Qt.callLater(flushCaptureHud)
+        }
+        function flushCaptureHud() {
+            captureSyncQueued = false
+            if (root.gameSubCaptureActive) {
+                lastCaptureActive = true
+                if (typeof veyra.updateCaptureHud === "function")
+                    veyra.updateCaptureHud(root.gameSubHudState)
+                else if (typeof veyra.updateRecordingHud === "function")
+                    veyra.updateRecordingHud(root.gameSubHudState)
+            } else if (lastCaptureActive) {
+                lastCaptureActive = false
+                const inactive = ({ active: false })
+                if (typeof veyra.updateCaptureHud === "function")
+                    veyra.updateCaptureHud(inactive)
+                else if (typeof veyra.updateRecordingHud === "function")
+                    veyra.updateRecordingHud(inactive)
+            }
+        }
+
+        onPixelRatioChanged: scheduleDisplaySync()
+        onViewportWidthChanged: scheduleDisplaySync()
+        onViewportHeightChanged: scheduleDisplaySync()
+        onBottomInsetChanged: scheduleDisplaySync()
+
+        property Connections rootConnections: Connections {
+            target: root
+            function onGameSubDisplayActiveChanged() { videoOverlayController.scheduleDisplaySync() }
+            function onGameSubCaptureActiveChanged() { videoOverlayController.scheduleCaptureSync() }
+            function onGameSubHudStateChanged() {
+                videoOverlayController.scheduleDisplaySync()
+                videoOverlayController.scheduleCaptureSync()
+            }
+            function onScreenChanged() { videoOverlayController.scheduleDisplaySync() }
+        }
+        property Connections bridgeConnections: Connections {
+            target: veyra
+            function onSnapshotChanged() {
+                if (root.gameSubDisplayActive && videoOverlayController.layoutCacheKey() !== videoOverlayController.lastLayoutKey)
+                    videoOverlayController.scheduleDisplaySync()
+            }
+            function onPreferencesChanged() {
+                videoOverlayController.layoutRevision += 1
+                videoOverlayController.scheduleDisplaySync()
+            }
+            function onSubtitlesChanged() {
+                videoOverlayController.layoutRevision += 1
+                videoOverlayController.scheduleDisplaySync()
+            }
+            function onCompareChanged() {
+                videoOverlayController.layoutRevision += 1
+                videoOverlayController.scheduleDisplaySync()
+            }
+            function onGameSubHudLoadFailed(message) {
+                veyra.gameSubEnabled = false
+                veyra.logUi("gamesub-hud", message)
+                toast.show(message, false)
+            }
+        }
+        Component.onCompleted: {
+            ready = true
+            scheduleDisplaySync()
+            scheduleCaptureSync()
+        }
+    }
+
     // Where the picture sits, per page, computed from the design's own layout
     // numbers rather than read from a laid-out child. A child reports 0x0 on the
     // frame the user opens a file, and that once produced a 1x1 swapchain.
@@ -1010,8 +1175,15 @@ Window {
             if (chord === veyra.shortcuts.replay) veyra.saveReplay("shortcut")
             if (root.ps5InputLocked && root.playbackShortcutInputAllowed && chord === veyra.shortcuts.toggleGameSub)
                 root.toggleGameSub()
+            if (root.ps5InputLocked && root.playbackShortcutInputAllowed && chord === veyra.shortcuts.toggleNpcMode)
+                root.toggleNpcMode()
             if (chord === veyra.shortcuts.fullscreenStats && root.fullscreen && dialogs.dialog === "" && !screenCrop.editing)
                 veyra.setPreference("fullscreenFrameStats", !veyra.preferences.fullscreenFrameStats)
+            // Enhancement hotkeys reach here only when rebound to a chord the capture
+            // forwards (F7-F10); the Ctrl+Alt defaults go to the console instead.
+            if (root.ps5InputLocked && root.playbackShortcutInputAllowed && !root.fullLocked)
+                for (const id of root.enhanceHotkeyIds)
+                    if (chord === veyra.shortcuts[id]) root.runEnhanceHotkey(id)
         }
     }
 
@@ -1091,6 +1263,7 @@ Window {
         owner: root
         playlist: veyra.playlist
         hasRecentFiles: veyra.recentFiles.length > 0
+        m3uBusy: veyra.m3uBusy
         toggleShortcut: veyra.shortcuts.playlist || "Ctrl+P"
         pinned: veyra.preferences.playlistPinned === true
         savedWidth: Number(veyra.preferences.playlistWidth || 500)
@@ -1103,6 +1276,10 @@ Window {
         onAddFiles: veyra.addPlaylistFilesDialog()
         onAddFolder: veyra.addPlaylistFolderDialog()
         onClearRecentFiles: veyra.clearRecentFiles()
+        onImportM3uFile: veyra.importM3uFileDialog()
+        onImportM3uUrl: url => veyra.importM3uUrl(url)
+        onRefreshM3uSource: id => veyra.refreshM3uSource(id)
+        onRemoveM3uSource: id => veyra.removeM3uSource(id)
     }
     NrTuningWindow {
         id: nrTuningWindow
@@ -1114,6 +1291,23 @@ Window {
         onSizeSaved: (w, h) => {
             veyra.setPreference("nrStudioWidth", w)
             veyra.setPreference("nrStudioHeight", h)
+        }
+    }
+    // Independent of the auto-hiding controls. Keep this out of both the
+    // D3D12 picture and the optional subtitle / GameSub recording overlays.
+    Loader {
+        id: recordingIndicator
+        active: root.visible && root.fullscreen && veyra.recording
+        sourceComponent: RecordingIndicator {
+            owner: root
+            paused: veyra.recordingState.paused === true
+            elapsed: veyra.formatTime(Math.floor(veyra.recordingState.seconds || 0)).padStart(5, "0")
+            interactive: !root.fullLocked && !root.ps5InputLocked && !veyra.moonlightCaptured && dialogs.dialog === ""
+            onPauseRequested: pause => veyra.setRecordingPaused(pause)
+            Component.onCompleted: {
+                veyra.excludeRecordingIndicator(this)
+                show()
+            }
         }
     }
     FullscreenBar {
@@ -1161,9 +1355,32 @@ Window {
         && !root.capturingShortcut
     readonly property bool playlistActionEnabled: root.playbackShortcutInputAllowed
         && !root.fullLocked && !root.ps5InputLocked && !veyra.moonlightCaptured
+    // Enhancement hotkeys (preset, frame generation, SR, NR, compare). While the
+    // keyboard is handed to a PS5 / Xbox / PC stream the keys belong to the
+    // stream, so only a chord the capture forwards (F7-F10) reaches the handler
+    // above. Typing in a text field of any Veyra window keeps its keys
+    // (AltGr letters such as ś/ń/ć are Ctrl+Alt chords).
+    readonly property var enhanceHotkeyIds: ["presetNext", "presetPrev", "fgMultiplierCycle", "fgToggle", "srToggle", "nrToggle", "compareToggle"]
+    readonly property bool enhanceHotkeysAllowed: root.playbackShortcutInputAllowed && !root.fullLocked
+        && !root.keyInText && !veyra.textInputFocused && !root.ps5InputLocked && !veyra.moonlightCaptured
+    function runEnhanceHotkey(id) {
+        switch (id) {
+        case "presetNext": veyra.cyclePreset(1); break
+        case "presetPrev": veyra.cyclePreset(-1); break
+        case "fgMultiplierCycle": veyra.cycleFgMultiplier(); break
+        case "fgToggle": veyra.toggleFgHotkey(); break
+        case "srToggle": veyra.toggleSrHotkey(); break
+        case "nrToggle": veyra.toggleNrHotkey(); break
+        case "compareToggle": veyra.toggleCompare(); break
+        }
+    }
+    function toggleNpcMode() {
+        veyra.gameSubNpcMode = veyra.gameSubNpcMode === 1 ? 0 : 1
+        toast.show(qsTr("路人字幕匹配") + " · " + (veyra.gameSubNpcMode === 1 ? qsTr("标准") : qsTr("低误报")), false)
+    }
     function toggleGameSub() {
         veyra.gameSubEnabled = !veyra.gameSubEnabled
-        toast.show(qsTr("电台/播客字幕") + " · " + (veyra.gameSubEnabled ? qsTr("已开启") : qsTr("已关闭")), false)
+        toast.show(qsTr("游戏字幕增强") + " · " + (veyra.gameSubEnabled ? qsTr("已开启") : qsTr("已关闭")), false)
     }
     // Rebindable (设置 → 快捷键); the hold-to-compare key is handled by the bridge's
     // application event filter because it needs the key release too.
@@ -1189,6 +1406,13 @@ Window {
         autoRepeat: false
         enabled: root.playbackShortcutInputAllowed && !root.ps5InputLocked && !veyra.moonlightCaptured
         onActivated: root.toggleGameSub()
+    }
+    Shortcut {
+        sequence: veyra.shortcuts.toggleNpcMode
+        context: Qt.WindowShortcut
+        autoRepeat: false
+        enabled: root.playbackShortcutInputAllowed && !root.ps5InputLocked && !veyra.moonlightCaptured
+        onActivated: root.toggleNpcMode()
     }
     Shortcut {
         sequence: veyra.shortcuts.toggleMode
@@ -1260,6 +1484,14 @@ Window {
     Shortcut { sequence: "Shift+X"; enabled: !root.capturingShortcut; onActivated: veyra.nudgeSubtitle(1000) }
     Shortcut { sequence: veyra.shortcuts.subtitleCyclePrimary || ""; enabled: !root.capturingShortcut; onActivated: veyra.cycleSubtitle(false) }
     Shortcut { sequence: veyra.shortcuts.subtitleCycleSecondary || ""; enabled: !root.capturingShortcut; onActivated: veyra.cycleSubtitle(true) }
+    // Enhancement hotkeys: one press, one change (each rebuilds the enhancement graph).
+    Shortcut { objectName: "hotkey-presetNext"; sequence: veyra.shortcuts.presetNext || ""; autoRepeat: false; enabled: root.enhanceHotkeysAllowed; onActivated: root.runEnhanceHotkey("presetNext") }
+    Shortcut { objectName: "hotkey-presetPrev"; sequence: veyra.shortcuts.presetPrev || ""; autoRepeat: false; enabled: root.enhanceHotkeysAllowed; onActivated: root.runEnhanceHotkey("presetPrev") }
+    Shortcut { objectName: "hotkey-fgMultiplierCycle"; sequence: veyra.shortcuts.fgMultiplierCycle || ""; autoRepeat: false; enabled: root.enhanceHotkeysAllowed; onActivated: root.runEnhanceHotkey("fgMultiplierCycle") }
+    Shortcut { objectName: "hotkey-fgToggle"; sequence: veyra.shortcuts.fgToggle || ""; autoRepeat: false; enabled: root.enhanceHotkeysAllowed; onActivated: root.runEnhanceHotkey("fgToggle") }
+    Shortcut { objectName: "hotkey-srToggle"; sequence: veyra.shortcuts.srToggle || ""; autoRepeat: false; enabled: root.enhanceHotkeysAllowed; onActivated: root.runEnhanceHotkey("srToggle") }
+    Shortcut { objectName: "hotkey-nrToggle"; sequence: veyra.shortcuts.nrToggle || ""; autoRepeat: false; enabled: root.enhanceHotkeysAllowed; onActivated: root.runEnhanceHotkey("nrToggle") }
+    Shortcut { objectName: "hotkey-compareToggle"; sequence: veyra.shortcuts.compareToggle || ""; autoRepeat: false; enabled: root.enhanceHotkeysAllowed; onActivated: root.runEnhanceHotkey("compareToggle") }
 
     // Toasts: a refused edit, a finished export, a failed open.
     UpdateBanner {
@@ -1601,9 +1833,7 @@ Window {
         if (!root.fullscreen && !root.maximized && !root.cinema)
             veyra.rememberWindowSize(root.width, root.height)
     }
-    // Per-palette startup intros: ClassicIntro (~1.52s) / LightIntro (~1.48s) run at a
-    // clean fixed pace independent of startup music; DuskIntro (~3.26s) keeps its music
-    // beat sync. Unloaded cleanly on finish so idle cost stays zero.
+    // Each intro uses its own frame clock and unloads on completion.
     property string introPalette: "classic"
     Component {
         id: classicIntroComp
@@ -1627,7 +1857,6 @@ Window {
         id: duskIntroComp
         DuskIntro {
             skipText: qsTr("单击或按任意键跳过")
-            musicClock: () => { const s = vyMusic.position(); return s >= 0 ? s * 1000 : -1 }
             onFrame: target = root.introTarget()
             onRevealHome: homePage.introHold = false
             onFinished: root.endIntro()
@@ -1677,15 +1906,14 @@ Window {
         function onFrameSwapped() {
             const i = introLoader.item
             if (!i || i.running || i.dismissing || i.ms !== 0) return
-            // Only the legacy dusk intro beat-syncs to startup music; classic & light run at 1.5 s.
-            i.followMusic = (root.introPalette === "dusk") && root.musicOn && root.musicSounding
             i.start()
-            veyra.logUi("ui-intro", "started palette=" + root.introPalette + " musicSync=" + i.followMusic)
+            veyra.logUi("ui-intro", "started palette=" + root.introPalette)
         }
         function onPageChanged() { if (introLoader.item && root.page !== "home") introLoader.item.dismiss() }
     }
     Component.onCompleted: {
         veyra.updates.startAutomaticCheck()
+        veyra.gameSubUpdates.automaticCheck()
         applyStartupSize()
         // Open on the configured page: the user's saved preference, or the
         // override a test passes on the command line.
@@ -1698,11 +1926,6 @@ Window {
         if (root.testAspect > 0) root.fitToFilm(root.testAspect)
         if (root.test.dialog !== undefined) dialogs.open(root.test.dialog)
         videoHost.syncRect()
-        // Independent of animation, palette, reduced motion and initial page. Never restart.
-        if (root.musicOn && vyMusic.available && !veyra.hasSource && !veyra.openingSource) {
-            vyMusic.prepare(veyra.volume)
-            vyMusic.play()
-        }
         if (root.test.menu !== undefined) testMenuTimer.start()
         if (root.test.fullBar !== undefined) testFullTimer.start()
         const activePalette = (veyra.preferences.palette === "light" || veyra.preferences.palette === "dusk")
@@ -1715,60 +1938,12 @@ Window {
         }
     }
 
-    // Startup music plays once, continuing after the intro or without it. Media-open
-    // intent or the shared setting/button permanently stops it for this launch.
-    readonly property bool musicOn: typeof vyMusic !== "undefined" && veyra.preferences.introMusic === true
-    readonly property bool musicSounding: typeof vyMusic !== "undefined" && (vyMusic.state === "loading" || vyMusic.state === "playing")
-    function stopStartupMusicForSession() {
-        if (typeof vyMusic === "undefined") return
-        vyMusic.pause()
-        veyra.logUi("ui-music", "stopped for this launch (button)")
-    }
     readonly property bool sourceOpen: veyra.hasSource
     onSourceOpenChanged: {
-        if (sourceOpen && typeof vyMusic !== "undefined") vyMusic.pause()
         if (sourceOpen && root.cinema && !root.fullscreen) {
             root.cineControls = true
             cineHide.restart()
         }
-    }
-    // Bottom right of the home page, above the intro too, while the music plays.
-    Rectangle {
-        id: musicButton
-        objectName: "music-toggle"
-        z: 1001
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: 16
-        width: 34
-        height: 34
-        radius: 17
-        visible: root.musicSounding && !veyra.hasSource
-        color: musicHover.hovered ? Theme.card3 : (Theme.light ? Qt.rgba(1, 1, 1, 0.84) : Qt.rgba(0, 0, 0, 0.28))
-        border.width: 1
-        border.color: Theme.stroke2
-        VIcon {
-            anchors.centerIn: parent
-            name: "music"
-            size: 16
-            color: vyMusic.muted ? Theme.t3 : Theme.t1
-        }
-        // Muted: the note crossed out.
-        Rectangle {
-            visible: vyMusic.muted
-            anchors.centerIn: parent
-            width: 22
-            height: 2
-            radius: 1
-            rotation: -45
-            color: Theme.t2
-        }
-        HoverHandler { id: musicHover; cursorShape: Qt.PointingHandCursor }
-        TapHandler {
-            onTapped: root.stopStartupMusicForSession()
-        }
-        ToolTip.visible: musicHover.hovered
-        ToolTip.text: qsTr("停止本次启动音乐")
     }
     // The menu anchors on laid-out buttons, so it opens once the page has settled.
     // --full-bar shown|hidden: enter fullscreen with the control window held shown

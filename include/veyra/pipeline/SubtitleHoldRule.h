@@ -86,15 +86,14 @@ inline Zone zoneFor(uint32_t width, uint32_t height) {
     return z;
 }
 // PushFPS Subtitle Hold: the band where a game draws its subtitles, along the bottom of the picture: the middle
-// 62.5 % of the width and the bottom 400 / 2160 of the height, from 4 % above the bottom edge (GTA 6's lines sit
-// at about 90 % of the height). Whole blocks, on even pixels; `size` is the width, so code that only knows
-// squares sees a zone it cannot take for one (`w != h`).
+// 70 % of the width and the bottom 576 / 2160 (~26.7 %) of the height, from 1.5 % above the bottom edge (covers
+// stacked 3-4 line dialogue + bottom objective prompts such as GTA 6 while staying clear of corner button prompts).
 inline Zone subtitleZoneFor(uint32_t width, uint32_t height) {
     Zone z;
-    uint32_t h = uint32_t(std::floor(400.0 * double(height) / 2160.0 + 0.5)) / kBlock * kBlock;
-    uint32_t w = uint32_t(std::floor(double(width) * 0.625 + 0.5)) / kBlock * kBlock;
+    uint32_t h = uint32_t(std::floor(576.0 * double(height) / 2160.0 + 0.5)) / kBlock * kBlock;
+    uint32_t w = uint32_t(std::floor(double(width) * 0.70 + 0.5)) / kBlock * kBlock;
     if (h < 4 * kBlock || w < 4 * kBlock || h > height || w > width) return z;
-    const uint32_t gap = uint32_t(std::floor(double(height) * 0.04 + 0.5));
+    const uint32_t gap = uint32_t(std::floor(double(height) * 0.015 + 0.5));
     if (h + gap > height) return z;
     z.w = z.size = w; z.h = h;
     z.x = ((width - w) / 2) & ~1u;

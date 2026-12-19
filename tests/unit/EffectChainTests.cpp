@@ -1137,6 +1137,12 @@ void testNrCorrectionDescription(){
 }
 void testPerLayerAntiFlickerSnapshot(){
     using namespace veyra::engine;
+    EnhancementSettings flat;flat.nr=true;flat.nrTemporal=true;
+    auto texture=flat;texture.nrAntiFlicker=NrAntiFlicker::LowFrequency;
+    check(requiresGraphRebuild(flat,texture)&&requiresGraphRebuild(texture,flat),
+          "switching an active flat NR tier in either direction rebuilds the temporal pass");
+    flat.nrTemporal=texture.nrTemporal=false;
+    check(!requiresGraphRebuild(flat,texture),"remembering an inactive tier leaves the live graph alone");
     for(uint32_t count:{1u,2u}){
         EnhancementSettings settings;settings.nr=true;settings.nrLayerCount=count;
         settings.nrTemporal=false;settings.nrAntiFlicker=NrAntiFlicker::Flow;
@@ -1147,6 +1153,26 @@ void testPerLayerAntiFlickerSnapshot(){
               "single and stacked snapshots retain first layer anti-flicker tier");
         if(count==2)check(restored.nrLayer(1).antiFlicker==NrAntiFlicker::Static,
                          "stacked snapshot retains independent second layer anti-flicker tier");
+        veyra::pipeline::EnhanceGraphDesc desc;
+        describeNrLayers(restored,desc);
+        auto effective=[&](size_t i){return i<desc.nrLayersAntiFlicker.size()?desc.nrLayersAntiFlicker[i]:desc.nrAntiFlicker;};
+        check(effective(0)==NrAntiFlicker::FlowPlus&&(count==1||effective(1)==NrAntiFlicker::Static),
+              "the GPU description uses each active NR layer's selected tier");
+        auto changed=restored;
+        changed.nrLayers[count-1].antiFlicker=NrAntiFlicker::LowFrequency;
+        if(count==1)changed.nrAntiFlicker=NrAntiFlicker::LowFrequency;
+        check(requiresGraphRebuild(restored,changed)&&requiresGraphRebuild(changed,restored),
+              "live tier switch rebuilds even when only the second NR pass changes");
+        changed.residual.correction.enabled=restored.residual.correction.enabled=true;
+        changed.nrLayers[count-1].residual.correction.enabled=restored.nrLayers[count-1].residual.correction.enabled=true;
+        check(!requiresGraphRebuild(restored,changed),"a tier hidden by correction does not rebuild the graph");
+        if(count==2){
+            restored.nrLayers[1].residual.correction.enabled=false;
+            restored.nrLayers[0].residual.correction.enabled=true;
+            describeNrLayers(restored,desc);
+            check(effective(0)==NrAntiFlicker::Flow&&effective(1)==NrAntiFlicker::Static,
+                  "correction overrides the tier of its own layer only");
+        }
     }
 }
 __declspec(noinline) void testInactiveEffectEdits(){
@@ -2533,6 +2559,93 @@ int main() {
         describeStages(request, otherFlow, desc);
         check(!desc.amdFlowObject && !desc.fgUsesFlow(),
               "AMD object flow: leaves other optical-flow backends on the saved motion choice");
+    }
+    {
+        // fgSmooth (live 2X VFG 3-slot smooth promotion) contracts.
+        EnhancementSettings base;
+        check(!base.fgSmooth, "fgSmooth: defaults to false");
+        base.frameGenerationBackend = FrameGenerationBackend::Vfg;
+        base.multiplier = 2;
+        base.content = ContentRate::Capture60To30;
+        auto smoothOn = base;
+        smoothOn.fgSmooth = true;
+
+        check(smoothOn.activeVideoSettings().fgSmooth && !base.activeVideoSettings().fgSmooth,
+              "fgSmooth: activeVideoSettings preserves fgSmooth on 2X VFG with 60to30 compat dedup");
+        check(requiresGraphRebuild(base, smoothOn) && requiresGraphRebuild(smoothOn, base),
+              "fgSmooth: toggling fgSmooth on 2X VFG + 60to30 compat requires a graph rebuild");
+
+        check(effectiveFgGraphMultiplier(smoothOn, false, true) == 3u &&
+              effectiveFgGraphMultiplier(base, false, true) == 2u &&
+              effectiveFgGraphMultiplier(smoothOn, true, true) == 2u &&
+              effectiveFgGraphMultiplier(smoothOn, false, false) == 2u,
+              "fgSmooth: effectiveFgGraphMultiplier returns 3 only for live non-image 2X VFG + 60to30 compat");
+
+        for (const auto otherContent : {ContentRate::Transport, ContentRate::Auto, ContentRate::Capture60To30Original}) {
+            auto wrongContent = base;
+            wrongContent.content = otherContent;
+            auto wrongContentSmooth = wrongContent;
+            wrongContentSmooth.fgSmooth = true;
+            check(!wrongContentSmooth.activeVideoSettings().fgSmooth &&
+                  !requiresGraphRebuild(wrongContent, wrongContentSmooth) &&
+                  effectiveFgGraphMultiplier(wrongContentSmooth, false, true) == 2u,
+                  "fgSmooth: normalized inactive unless content is Capture60To30");
+            check(requiresGraphRebuild(smoothOn, wrongContentSmooth) &&
+                  requiresGraphRebuild(wrongContentSmooth, smoothOn),
+                  "fgSmooth: switching content away from Capture60To30 rebuilds graph from 3X back to 2X");
+        }
+
+        auto mult3 = base; mult3.multiplier = 3;
+        auto mult3Smooth = mult3; mult3Smooth.fgSmooth = true;
+        check(!mult3Smooth.activeVideoSettings().fgSmooth && !requiresGraphRebuild(mult3, mult3Smooth) &&
+              effectiveFgGraphMultiplier(mult3Smooth, false, true) == 3u,
+              "fgSmooth: normalized inactive at 3X VFG with no spurious rebuild");
+
+        auto mult1 = base; mult1.multiplier = 1;
+        auto mult1Smooth = mult1; mult1Smooth.fgSmooth = true;
+        check(!mult1Smooth.activeVideoSettings().fgSmooth && !requiresGraphRebuild(mult1, mult1Smooth) &&
+              effectiveFgGraphMultiplier(mult1Smooth, false, true) == 1u,
+              "fgSmooth: normalized inactive when FG is off (1X)");
+
+        auto dlss = base; dlss.frameGenerationBackend = FrameGenerationBackend::Dlss;
+        auto dlssSmooth = dlss; dlssSmooth.fgSmooth = true;
+        check(!dlssSmooth.activeVideoSettings().fgSmooth && !requiresGraphRebuild(dlss, dlssSmooth) &&
+              effectiveFgGraphMultiplier(dlssSmooth, false, true) == 2u,
+              "fgSmooth: normalized inactive on non-VFG backend (DLSS)");
+
+        auto amdVfg = base; amdVfg.frameGenerationBackend = FrameGenerationBackend::AmdVfg;
+        auto amdVfgSmooth = amdVfg; amdVfgSmooth.fgSmooth = true;
+        check(!amdVfgSmooth.activeVideoSettings().fgSmooth && !requiresGraphRebuild(amdVfg, amdVfgSmooth) &&
+              effectiveFgGraphMultiplier(amdVfgSmooth, false, true) == 2u,
+              "fgSmooth: normalized inactive on legacy AmdVfg backend");
+
+        StageRequest req;
+        req.width = 1920; req.height = 1080; req.fg = true; req.fgMultiplier = 2;
+        req.nvidiaAdapter = true; req.liveSource = true;
+        veyra::pipeline::EnhanceGraphDesc desc;
+        describeStages(req, smoothOn, desc);
+        check(desc.fgSmooth && desc.liveSource && desc.fgMultiplier == 3u,
+              "fgSmooth: describeStages allocates 3X graph multiplier for live 2X VFG");
+
+        describeStages(req, base, desc);
+        check(!desc.fgSmooth && desc.fgMultiplier == 2u,
+              "fgSmooth: describeStages keeps 2X graph multiplier when fgSmooth is off");
+
+        auto smoothFixed = smoothOn;
+        smoothFixed.content = ContentRate::Capture60To30Original;
+        describeStages(req, smoothFixed, desc);
+        check(!desc.fgSmooth && desc.fgMultiplier == 2u,
+              "fgSmooth: describeStages keeps 2X graph multiplier when content is not Capture60To30");
+
+        req.liveSource = false;
+        describeStages(req, smoothOn, desc);
+        check(desc.fgSmooth && !desc.liveSource && desc.fgMultiplier == 2u,
+              "fgSmooth: describeStages keeps 2X graph multiplier for file playback");
+
+        req.liveSource = true; req.exportJob = true;
+        describeStages(req, smoothOn, desc);
+        check(!desc.liveSource && desc.fgMultiplier == 2u,
+              "fgSmooth: describeStages keeps 2X graph multiplier for export jobs");
     }
     std::printf(failures ? "effect chain: %d FAILURES\n" : "effect chain: all checks passed\n", failures);
     return failures ? 1 : 0;

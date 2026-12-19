@@ -58,6 +58,9 @@ public:
     // ---- network / server playback (#48) -----------------------------------------
     // The shared demux session the audio pipeline reads from too; null for local files.
     std::shared_ptr<media::DemuxSession> sharedSession() const { return demuxer_.session(); }
+    uint64_t videoBits(int64_t second) const {
+        return second < firstRateSecond_ ? 0 : demuxer_.videoBits(second);
+    }
     // Zeroed (active=false) when the source does not go through a session.
     media::NetworkStats networkStats() const;
     // Playback position on the media timeline, written by the engine each turn so the
@@ -178,13 +181,14 @@ private:
     // colour write-back can re-apply it. parseColor() only reads the stream, so the
     // write-back would otherwise restore the SDR reading every frame and the switch
     // would look applied at open then silently do nothing.
-    bool iptvHlg_ = false;
+    IptvHlgMode iptvHlg_ = IptvHlgMode::Off;
     uint64_t sequence_ = 0;
     uint64_t epoch_ = 1;
     uint64_t framesRead_ = 0;
     uint64_t ptsFallbacks_ = 0; // frames delivered with best_effort/dts timestamps
     uint64_t seekCount_ = 0;
     bool pendingSeekFlag_ = false;
+    int64_t firstRateSecond_ = 0;
     bool draining_ = false;
     // E3 (deep-perf 2026-11-30): after a frame is handed out, the next packet is sent
     // to the hardware decoder at once, so its decode runs while the graph processes

@@ -1,5 +1,6 @@
 #include "veyra/engine/EngineController.h"
 #include "veyra/gfx/GpuSchedulingPriority.h"
+#include "veyra/gfx/NvidiaVrr.h"
 #include "veyra/Log.h"
 #include "veyra/source/CaptureCardSource.h"
 #include "veyra/source/ScreenCaptureSource.h"
@@ -55,8 +56,16 @@ int wmain(int argc,wchar_t** argv){
     const bool xess=scenario==L"xess"||scenario==L"screen-xess"||scenario==L"native-xess";
     if(scenario==L"legacy"){if(mode!=-1)return 2;SetEnvironmentVariableW(L"VEYRA_TEST_LEGACY_SWAPCHAIN",L"1");}
     std::filesystem::path dir=argv[2];std::filesystem::create_directories(dir);
-    SetEnvironmentVariableW(L"VEYRA_VERBOSE_FRAME_LOGS",screen&&!latency?L"0":L"1");
-    veyra::Logger::instance().openFile((dir/L"engine.log").wstring());veyra::Logger::instance().setConsoleEnabled(false);
+    if(!GetEnvironmentVariableW(L"VEYRA_VERBOSE_FRAME_LOGS",nullptr,0))
+        SetEnvironmentVariableW(L"VEYRA_VERBOSE_FRAME_LOGS",screen&&!latency?L"0":L"1");
+    // Match the player. A blocked log sink must not hold the presentation
+    // thread while per-frame diagnostics are enabled for a timing run.
+    auto& logger=veyra::Logger::instance();
+    logger.setConsoleEnabled(false);
+    if(!logger.startAsync()||!logger.openFile((dir/L"engine.log").wstring())){
+        std::cerr<<"FAIL asynchronous pacing log"<<std::endl;
+        return 2;
+    }
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)))return 2;
     const bool physical=scenario==L"capture-nr"||scenario==L"capture-nr-recovery";
     if(physical&&(multiplier<2||multiplier>6))return 2;
@@ -111,7 +120,10 @@ int wmain(int argc,wchar_t** argv){
     int failures=0;auto check=[&](bool value,const char* name){std::cout<<(value?"PASS ":"FAIL ")<<name<<std::endl;failures+=!value;};
     {
         EngineController engine;engine.setVolume(0,true);
-        PresentationSettings p{mode>=0,PacingMode(std::max(0,mode)),DisplaySync(display)};p.fullscreen=pacingFullscreen;engine.requestPresentation(p);
+        PresentationSettings p{mode>=0,PacingMode(std::max(0,mode)),DisplaySync(display)};
+        p.fullscreen=pacingFullscreen;
+        p.variableRefresh=envText(L"VEYRA_TEST_PACING_VRR")==L"1";
+        engine.requestPresentation(p);
         if(const auto corner=envText(L"VEYRA_TEST_PACING_FPS_CORNER");!corner.empty())engine.setFullscreenFrameStats(_wtoi(corner.c_str()));
         const bool native=scenario.starts_with(L"native-");
         if(native){p.nvidiaLowLatency=mode<0?NvidiaLowLatency::Off:NvidiaLowLatency::On;engine.requestPresentation(p);}
@@ -124,20 +136,29 @@ int wmain(int argc,wchar_t** argv){
         if(scenario==L"effects"||scenario==L"native-effects"){effects.nr=true;effects.sr=true;effects.srTarget=veyra::pipeline::SrTarget::Qhd;}
         if(scenario==L"latency-screen-sr"||overBudgetVfg){effects.sr=true;effects.srTarget=veyra::pipeline::SrTarget::Uhd4K;}
         if(overBudgetVfg)effects.vfgQuality=2;
-        // replay-vfg-low|medium|high: a clip through the live scheduler (with VEYRA_TEST_REPLAY_AS_CARD, paced like a capture card).
+        // replay-vfg-low|medium|high / replay-amdvfg-medium|high: a clip through the live scheduler (with VEYRA_TEST_REPLAY_AS_CARD, paced like a capture card).
         const bool replayVfg=scenario.starts_with(L"replay-vfg-");
+        const bool replayAmdVfg=scenario.starts_with(L"replay-amdvfg-");
         const bool replayRife=scenario==L"replay-rife";
         if(replayVfg){effects.frameGenerationBackend=FrameGenerationBackend::Vfg;effects.vfgQuality=scenario==L"replay-vfg-high"||scenario==L"replay-vfg-toggle"?2:scenario==L"replay-vfg-medium"?1:0;}
+        if(replayAmdVfg){effects.frameGenerationBackend=FrameGenerationBackend::AmdVfg;effects.vfgQuality=scenario==L"replay-amdvfg-medium"?1:2;}
         if(replayRife)effects.frameGenerationBackend=FrameGenerationBackend::Rife;
         if(GetEnvironmentVariableW(L"VEYRA_TEST_VFG_NO_AUTO_REGULATE",nullptr,0)>0)effects.vfgAutoRegulate=false;
+        const bool replayNr1440=replayVfg&&envText(L"VEYRA_TEST_PACING_NR1440")==L"1";
+        if(replayNr1440){effects.nr=true;effects.nrPolicy=veyra::pipeline::NrSizePolicy::P1440;}
         if(physical){effects.nr=true;effects.sr=false;}
         if(const auto content=envText(L"VEYRA_TEST_PACING_CONTENT");!content.empty())
             effects.content=content==L"auto"?ContentRate::Auto:content==L"60to30"?ContentRate::Capture60To30:content==L"60to30orig"?ContentRate::Capture60To30Original:ContentRate::Transport;
+        if(envText(L"VEYRA_TEST_PACING_FG_SMOOTH")==L"1"){
+            effects.fgSmooth=true;
+            effects.content=ContentRate::Capture60To30;
+        }
+        effects.pacingRepair=envText(L"VEYRA_TEST_PACING_REPAIR")==L"1";
         if(const auto tier=envText(L"VEYRA_TEST_PACING_VFG_QUALITY");!tier.empty())effects.vfgQuality=unsigned(std::clamp(_wtoi(tier.c_str()),0,2));
         if(const auto perfOpt=envText(L"VEYRA_TEST_PACING_VFG_PERF_OPT");!perfOpt.empty())effects.vfgPerfOptimized=(perfOpt!=L"0");
-        auto options=PlayerOptions::from(effects);options.captureReplayForTest=scenario==L"replay"||replayVfg||replayRife;
+        auto options=PlayerOptions::from(effects);options.captureReplayForTest=scenario==L"replay"||replayVfg||replayAmdVfg||replayRife;
         options.softwareDecode=envText(L"VEYRA_TEST_PACING_SOFTWARE_DECODE")==L"1";
-        std::cout<<"content="<<unsigned(effects.content)<<" softwareDecode="<<options.softwareDecode<<" fullscreen="<<pacingFullscreen<<" vfgQuality="<<effects.vfgQuality<<" vfgPerfOpt="<<effects.vfgPerfOptimized<<" autoRegulate="<<effects.vfgAutoRegulate<<std::endl;
+        std::cout<<"content="<<unsigned(effects.content)<<" softwareDecode="<<options.softwareDecode<<" fullscreen="<<pacingFullscreen<<" vfgQuality="<<effects.vfgQuality<<" vfgPerfOpt="<<effects.vfgPerfOptimized<<" autoRegulate="<<effects.vfgAutoRegulate<<" fgSmooth="<<effects.fgSmooth<<" pacingRepair="<<effects.pacingRepair<<std::endl;
         // EngineController reads once per process whether VEYRA_TEST_VIDEO_WORK_MS exists
         // (2.2.3 deep-perf batch 7); arm it before the first open so later values apply.
         SetEnvironmentVariableW(L"VEYRA_TEST_VIDEO_WORK_MS",L"0");
@@ -146,7 +167,16 @@ int wmain(int argc,wchar_t** argv){
         auto wait=[&](auto predicate,int ms=15000){auto end=Clock::now()+std::chrono::milliseconds(ms);while(Clock::now()<end){pump();auto s=engine.snapshot();if(s.failed)return false;if(predicate(s))return true;std::this_thread::sleep_for(std::chrono::milliseconds(2));}return false;};
         check(wait([](auto& s){return s.frames>10;},scenario==L"native-effects"||scenario==L"latency-screen-sr"||overBudgetVfg?30000:15000),"first frames");
         if(physical){const auto warm=Clock::now();check(wait([&](auto& s){return Clock::now()-warm>=std::chrono::seconds(10)&&s.nrActive&&s.fgActive;},20000),"ten second warmup with NR and DLSS active");}
+        if(replayNr1440){const auto warm=Clock::now();check(wait([&](auto& s){return Clock::now()-warm>=std::chrono::seconds(10)&&s.nrActive&&s.fgActive;},20000),"ten second warmup with NR and VFG active");}
         std::ofstream samples(dir/L"snapshots.csv");samples<<"wall,position,frames,generated,lateMs,queueReadyMs,presentMs,skipped,effective,mode,sync,revision\n";
+        const auto reportVrr=[&](const char* phase){
+            if(!replayVfg||!p.variableRefresh)return;
+            const auto state=veyra::gfx::queryVrr(window);
+            std::cout<<"driverVrr phase="<<phase<<" known="<<state.known<<" requested="<<state.requested
+                     <<" active="<<state.enabled<<" inMode="<<state.inVrrMode
+                     <<" simulated="<<state.simulated<<" amd="<<state.amd<<std::endl;
+        };
+        reportVrr("begin");
         const auto start=Clock::now();auto last=engine.snapshot();const auto first=last;
         const auto host=[](){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()/100;};
         std::cout<<"measurementStart="<<host()<<" requestedMode="<<mode<<std::endl;
@@ -159,6 +189,7 @@ int wmain(int argc,wchar_t** argv){
         }
         const auto speed=(last.position-first.position)/std::chrono::duration<double>(Clock::now()-start).count();
         std::cout<<"measurementEnd="<<host()<<" elapsedSeconds="<<std::chrono::duration<double>(Clock::now()-start).count()<<std::endl;
+        reportVrr("end");
         if(physical){check(last.nrActive&&last.fgActive&&last.nrEvaluated>first.nrEvaluated,"real capture NR and DLSS remain active");std::cout<<"captureReceivedDelta="<<last.captureReceived-first.captureReceived<<" captureDroppedDelta="<<last.captureDropped-first.captureDropped<<" generatedDelta="<<last.generated-first.generated<<" requested="<<mode<<" effective="<<(last.presentationEffective.enabled?int(last.presentationEffective.mode):-1)<<std::endl;}
         if(replayRife){
             const auto& flow=last.metrics.flow;
@@ -178,6 +209,7 @@ int wmain(int argc,wchar_t** argv){
         std::cout<<"mediaSpeed="<<speed<<" processedDelta="<<last.frames-first.frames<<std::endl;
         {std::string status(4096,char(0));status.resize(std::max(0,WideCharToMultiByte(CP_UTF8,0,last.presentationStatus.c_str(),-1,status.data(),int(status.size()),nullptr,nullptr)-1));std::cout<<"presentationStatus="<<status<<std::endl;}
         check(!last.failed&&last.frames>first.frames+10&&speed>.8&&speed<1.2,"sustained playback at media speed");
+        if(replayNr1440)check(last.nrActive&&last.nrEvaluated>first.nrEvaluated,"replay NR remains active");
         // Without FG the ready->Present wait is display capacity only, never a first-frame PTS anchor.
         if(latency&&multiplier==1){std::cout<<"schedulingWaitP95Ms="<<last.schedulingWaitP95Ms<<std::endl;check(last.schedulingWaitP95Ms<1000.0/std::max<DWORD>(dm.dmDisplayFrequency,30)+2,"screen capture without FG is held at most one display refresh");}
         if(scenario==L"replay-vfg-toggle")for(const bool on:{false,true}){

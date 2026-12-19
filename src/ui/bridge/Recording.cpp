@@ -21,6 +21,9 @@ bool QmlPlayerBridge::recordingHevc() const { return impl_->prefBool("recordHevc
 bool QmlPlayerBridge::recordingAudio() const { return impl_->prefBool("recordAudio", true); }
 bool QmlPlayerBridge::recording() const { return impl_->recordingState.value("active").toBool(); }
 QVariantMap QmlPlayerBridge::recordingState() const { return impl_->recordingState; }
+void QmlPlayerBridge::updateRecordingHud(const QVariantMap& state) {
+    updateCaptureHud(state);
+}
 
 bool QmlPlayerBridge::recordingMicrophone() const { return impl_->prefBool("recordMic", false); }
 QString QmlPlayerBridge::recordingMicrophoneId() const { return impl_->prefString("recordMicDevice"); }
@@ -47,6 +50,7 @@ engine::RecordingSettings QmlPlayerBridge::recordingOptions() const {
     // NVENC tuning (设置 → 录制): two-pass and psycho-visual AQ, both off by default.
     options.multipass = uint32_t(std::clamp(impl_->prefInt("recordMultipass", 0), 0, 2));
     options.psychoAq = impl_->prefBool("recordPsychoAq", false);
+    options.includeOverlays = impl_->prefBool("recordGameSubHud", true);
     options.replaySeconds = uint32_t(replaySeconds());
     // Tests only: a small memory cap shows what the cap does.
     if (const int mb = qEnvironmentVariableIntValue("VEYRA_TEST_REPLAY_MEMORY_MB"); mb > 0) options.replayMemoryBytes = uint64_t(mb) << 20;
@@ -78,10 +82,33 @@ bool QmlPlayerBridge::startRecording(const QString& source) {
     if (!hasSource()) { logRecordingRequest("start", source, binding, impl_->lastShortcutKey, "refused=no-source"); emit notice(tr("没有正在播放的画面，无法录制"), true); return false; }
     logRecordingRequest("start", source, binding, impl_->lastShortcutKey, "requested");
     std::wstring error;
-    if (!impl_->engine.requestRecording(recordingOptions(), error)) { emit notice(uiText(error), true); return false; }
+    auto options=recordingOptions();
+    if (!impl_->engine.requestRecording(options, error)) { emit notice(uiText(error), true); return false; }
+    impl_->activeRecordingHudMailbox.reset();
+    impl_->recordingState["includeGameSubHud"]=options.includeOverlays;
     // Shown at once; the poll fills in the file and the counters.
     impl_->recordingState["active"] = true;
+    impl_->recordingState["paused"] = false;
+    impl_->recordingState["seconds"] = 0.0;
     impl_->recordingState["failed"] = false;
+    drawSubtitleOverlay();
+    emit recordingChanged();
+    return true;
+}
+void QmlPlayerBridge::excludeRecordingIndicator(QObject* window) const {
+    // The indicator is outside the recorded texture. Also exclude its native
+    // window from Windows display capture, before it first becomes visible.
+    if (auto* indicator = qobject_cast<QWindow*>(window)) {
+        const HWND hwnd = reinterpret_cast<HWND>(indicator->winId());
+        if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+            veyra::log::warn("ui-record", std::format("indicator exclusion failed error={}", GetLastError()));
+    }
+}
+bool QmlPlayerBridge::setRecordingPaused(bool paused) {
+    if (!recording() || !impl_->engine.setRecordingPaused(paused)) return false;
+    const auto live = impl_->engine.recordingSnapshot();
+    impl_->recordingState["paused"] = live.paused;
+    impl_->recordingState["seconds"] = live.seconds;
     emit recordingChanged();
     return true;
 }
@@ -90,7 +117,24 @@ bool QmlPlayerBridge::stopRecording(const QString& source) {
     if (!recording()) { logRecordingRequest("stop", source, binding, impl_->lastShortcutKey, "refused=not-recording"); return false; }
     logRecordingRequest("stop", source, binding, impl_->lastShortcutKey, "requested");
     impl_->engine.stopRecording();
+    impl_->activeRecordingHudMailbox.reset();
+    const bool keepCaptureHud = (replayEnabled() && impl_->prefBool("recordGameSubHud", true))
+        || (virtualCameraEnabled() && impl_->prefBool("virtualCameraSubtitles", true));
+    if (impl_->recordingHud) {
+        impl_->recordingHud->setRecordingMailbox({});
+        if (!keepCaptureHud) impl_->recordingHud.reset();
+    }
+    if (!keepCaptureHud) {
+        impl_->captureSubtitleRasterizer.clearCache();
+        if (impl_->engine.captureOverlays().subtitles.serial() != 0)
+            impl_->engine.captureOverlays().subtitles.publish({});
+        if (impl_->engine.captureOverlays().gameSubHud.serial() != 0)
+            impl_->engine.captureOverlays().gameSubHud.publish({});
+    }
+    impl_->recordingState["includeGameSubHud"] = false;
     impl_->recordingState["active"] = false;
+    impl_->recordingState["paused"] = false;
+    updateGameSubGpuPriorityCap();
     emit recordingChanged();
     return true;
 }
@@ -104,6 +148,7 @@ void QmlPlayerBridge::syncReplay() {
     if (!impl_->engine.setReplay(enabled, recordingOptions(), error)) emit notice(uiText(error), true);
     veyra::log::info("ui-replay", std::format("replay {} seconds={} microphone={}", enabled ? "on" : "off", replaySeconds(),
                                               recordingMicrophone() ? (recordingMicrophoneTrack() ? "track" : "mixed") : "off"));
+    drawSubtitleOverlay();
     pollReplay();
 }
 bool QmlPlayerBridge::saveReplay(const QString& source) {

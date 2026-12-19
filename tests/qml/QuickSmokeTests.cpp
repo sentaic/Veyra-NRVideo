@@ -231,6 +231,8 @@ QtObject {
     // Off by default, as before these existed: only the low latency test turns them on.
     property bool nvidiaLowLatencyAvailable: false
     property int nvidiaLowLatency: 0
+    property int iptvHlgMode: 0
+    property string fileColorSource: ""
     property bool running: false
     property string presentationStatus: ""
     signal settingsChanged()
@@ -260,6 +262,14 @@ QtObject {
     function openAudioDialog() {}
     function openSubtitleDialog() {}
     function playAdjacentTrack(delta) { return false }
+    property bool m3uBusy: false
+    property int m3uFileDialogs: 0
+    property var m3uUrlImports: []
+    property var playlist: ({count: 0, currentIndex: -1, groups: [], activeGroup: "", m3uSources: []})
+    function importM3uFileDialog() { ++m3uFileDialogs }
+    function importM3uUrl(url) { m3uUrlImports = m3uUrlImports.concat([url]); return true }
+    function refreshM3uSource(id) { return true }
+    function removeM3uSource(id) { return true }
     property string fgEffectiveBadge: ""
     property string fgEffectiveDetail: ""
     property var rifeDownload: ({ready: false, downloading: false, progress: 0, status: ""})

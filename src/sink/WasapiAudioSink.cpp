@@ -13,6 +13,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <utility>
 #include <SoundTouch.h>
 
 extern "C" {
@@ -84,7 +85,8 @@ bool AudioPipeline::open(const std::wstring& path,const std::atomic<bool>* cance
         if(p->codec_type!=AVMEDIA_TYPE_AUDIO)continue;
         const auto* language=av_dict_get(stream->metadata,"language",nullptr,0);
         const auto* title=av_dict_get(stream->metadata,"title",nullptr,0);
-        tracks_.push_back({int(i),language?language->value:"",title?title->value:"",avcodec_get_name(p->codec_id),unsigned(p->ch_layout.nb_channels)});
+        tracks_.push_back({int(i),language?language->value:"",title?title->value:"",avcodec_get_name(p->codec_id),
+            unsigned(p->ch_layout.nb_channels), av_channel_layout_index_from_channel(&p->ch_layout, AV_CHAN_LOW_FREQUENCY) >= 0});
     }
     const AVCodec* codec = nullptr;
     const int si = av_find_best_stream(fmt_, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
@@ -117,7 +119,8 @@ bool AudioPipeline::open(std::shared_ptr<media::DemuxSession> session)
     for(const auto& stream:session_->streams()){
         if(stream.type!=AVMEDIA_TYPE_AUDIO||!stream.parameters)continue;
         const auto* p=stream.parameters.get();
-        tracks_.push_back({stream.index,stream.language,stream.title,avcodec_get_name(p->codec_id),unsigned(p->ch_layout.nb_channels)});
+        tracks_.push_back({stream.index,stream.language,stream.title,avcodec_get_name(p->codec_id),
+            unsigned(p->ch_layout.nb_channels), av_channel_layout_index_from_channel(&p->ch_layout, AV_CHAN_LOW_FREQUENCY) >= 0});
     }
     const int si=session_->audioStream();
     if(si<0){
@@ -164,9 +167,13 @@ bool AudioPipeline::selectTrack(int si)
         avcodec_free_context(&candidate);return false;
     }
     avcodec_free_context(&codecCtx_);codecCtx_=candidate;streamIndex_=si;streamTimeBase_=timeBase;pcmFormat_=format;
-    startTimeUs_ = session_ ? session_->startTimeUs()
+    const int64_t rawStartUs = session_ ? session_->startTimeUs()
         : (fmt_ && fmt_->start_time != AV_NOPTS_VALUE
             ? av_rescale_q(fmt_->start_time, AV_TIME_BASE_Q, AVRational{1, 1000000}) : 0);
+    // Match MediaFileSource::framePts(): only normalize positive container start_time
+    // so negative priming offsets (AAC/Opus edit lists) stay aligned with video and subtitles.
+    startTimeUs_ = rawStartUs > 0 ? rawStartUs : 0;
+    bitrate_.reset(startTimeUs_);
     sessionDiscontinuity_=false;
     if(swr_)swr_free(&swr_);
     resetTempo();
@@ -600,6 +607,10 @@ void AudioPipeline::decodeBlock()
 {
     AVFrame* frame = av_frame_alloc();
     if (!frame) return;
+    // Seeking a program stream by video timestamp can land inside an AC-3
+    // frame. Only the first packet of that seek may be a truncated prefix.
+    bool firstAfterSeek = discardUntilPtsMs_ >= 0 && fmt_ && !networkTarget_ &&
+        fmt_->iformat == av_find_input_format("mpeg") && codecCtx_->codec_id == AV_CODEC_ID_AC3;
     // Always receive pending frames before sending another packet. EAGAIN
     // leaves the packet owned here until the decoder actually accepts it.
     while (bufferedMs() < kAudioHighWatermarkMs && !stopFlag_ && !seekRequested_ && !decodedEof_) {
@@ -710,13 +721,25 @@ void AudioPipeline::decodeBlock()
             if (sessionDiscontinuity_) {
                 // First packet of a new live connection: the old decoder state is meaningless.
                 sessionDiscontinuity_ = false;
+                bitrate_.reset(startTimeUs_);
                 avcodec_flush_buffers(codecCtx_);
                 if (swr_) swr_free(&swr_);
                 log::info("audio", "network source reconnected: audio decoder reset");
             }
         }
         const int sent = avcodec_send_packet(codecCtx_, packet_);
+        if (firstAfterSeek && sent == AVERROR_INVALIDDATA) {
+            firstAfterSeek = false;
+            log::warn("audio", std::format("skipped incomplete AC-3 packet after MPEG-PS seek bytes={} code={}", packet_->size, sent));
+            av_packet_unref(packet_);
+            havePacket_ = false;
+            continue;
+        }
         if (sent == 0) {
+            firstAfterSeek = false;
+            const auto ts = packet_->pts != AV_NOPTS_VALUE ? packet_->pts : packet_->dts;
+            if (ts != AV_NOPTS_VALUE)
+                bitrate_.add(av_rescale_q(ts, streamTimeBase_, {1, 1000000}), packet_->size);
             av_packet_unref(packet_);
             havePacket_ = false;
             damagedAudioRuns_ = 0;
@@ -775,6 +798,7 @@ bool AudioPipeline::rewindSession(double target)
     std::lock_guard lock(mutex_);
     if (generation != sessionGeneration_) {
         sessionGeneration_ = generation;
+        bitrate_.reset(startTimeUs_, int64_t(target * 1000));
         ring_.clear();ringFrames_=0;segments_.clear();
         if(havePacket_){av_packet_unref(packet_);havePacket_=false;}
         avcodec_flush_buffers(codecCtx_);
@@ -889,52 +913,123 @@ bool bitstreamRenderEndpointReserved(){
 }
 
 struct AudioRenderer::EndpointNotifier : IMMNotificationClient {
-    std::atomic<HRESULT>* error;std::atomic<unsigned long> refs{1};
-    AudioRenderer* owner=nullptr;
-    explicit EndpointNotifier(std::atomic<HRESULT>* target,AudioRenderer* renderer):error(target),owner(renderer){}
-    void invalidate(const char* why){
-        error->store(AUDCLNT_E_DEVICE_INVALIDATED);
-        log::info("audio",std::format("{}; scheduling endpoint rebuild",why));
+    // Self-contained lifetime guard: COM callbacks run on MMDevApi worker threads
+    // and can outlive AudioRenderer or race with shutdown()/start(). Immutable
+    // endpoint snapshots avoid reading AudioRenderer's std::wstring members across
+    // threads, and mutex protects only the owner pointer check + atomic store so
+    // it is never held across COM calls or logging.
+    struct State {
+        std::mutex mutex;
+        AudioRenderer* owner = nullptr;
+        std::wstring deviceId;
+        std::wstring preferredId;
+        bool followsDefault = true;
+        bool onFallback = false;
+    };
+
+    std::shared_ptr<State> state;
+    std::atomic<unsigned long> refs{1};
+
+    explicit EndpointNotifier(std::shared_ptr<State> shared) : state(std::move(shared)) {}
+
+    void detach() noexcept {
+        if (!state) return;
+        std::lock_guard lock(state->mutex);
+        state->owner = nullptr;
     }
-    ULONG STDMETHODCALLTYPE AddRef()override{return ULONG(++refs);}
-    ULONG STDMETHODCALLTYPE Release()override{const ULONG n=ULONG(--refs);if(!n)delete this;return n;}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** pp)override{if(!pp)return E_POINTER;if(id==__uuidof(IUnknown)||id==__uuidof(IMMNotificationClient)){*pp=this;AddRef();return S_OK;}*pp=nullptr;return E_NOINTERFACE;}
+
+    static bool sameEndpointId(const std::wstring& stored, LPCWSTR incoming) noexcept {
+        if (!incoming || stored.empty()) return false;
+        return CompareStringOrdinal(stored.c_str(), -1, incoming, -1, TRUE) == CSTR_EQUAL;
+    }
+
+    void invalidate(const char* why) noexcept {
+        if (!state) return;
+        bool notified = false;
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->owner) {
+                state->owner->lastError_.store(AUDCLNT_E_DEVICE_INVALIDATED);
+                notified = true;
+            }
+        }
+        if (notified) {
+            try {
+                log::info("audio", std::format("{}; scheduling endpoint rebuild", why));
+            } catch (...) {}
+        }
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ULONG(++refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = ULONG(--refs);
+        if (!n) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** pp) override {
+        if (!pp) return E_POINTER;
+        if (id == __uuidof(IUnknown) || id == __uuidof(IMMNotificationClient)) {
+            *pp = this;
+            AddRef();
+            return S_OK;
+        }
+        *pp = nullptr;
+        return E_NOINTERFACE;
+    }
     // The chosen device going away drops to the default; its return switches back.
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id,DWORD state)override{
-        if(!id||!owner)return S_OK;
-        if(!owner->followsDefault_.load()&&owner->deviceId_==id&&state!=DEVICE_STATE_ACTIVE)invalidate("chosen render endpoint left the active state");
-        else if(owner->onFallback_.load()&&owner->preferredId_==id&&state==DEVICE_STATE_ACTIVE)invalidate("chosen render endpoint is back");
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id, DWORD deviceState) override {
+        if (!id || !state) return S_OK;
+        if (!state->followsDefault && sameEndpointId(state->deviceId, id) && deviceState != DEVICE_STATE_ACTIVE)
+            invalidate("chosen render endpoint left the active state");
+        else if (state->onFallback && sameEndpointId(state->preferredId, id) && deviceState == DEVICE_STATE_ACTIVE)
+            invalidate("chosen render endpoint is back");
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR id)override{
-        if(id&&owner&&owner->onFallback_.load()&&owner->preferredId_==id)invalidate("chosen render endpoint was added");
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR id) override {
+        if (id && state && state->onFallback && sameEndpointId(state->preferredId, id))
+            invalidate("chosen render endpoint was added");
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR id)override{
-        if(id&&owner&&!owner->followsDefault_.load()&&owner->deviceId_==id)invalidate("chosen render endpoint was removed");
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR id) override {
+        if (id && state && !state->followsDefault && sameEndpointId(state->deviceId, id))
+            invalidate("chosen render endpoint was removed");
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR,const PROPERTYKEY)override{return S_OK;}
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow,ERole role,LPCWSTR)override{
-        if(flow==eRender&&role==eConsole&&(!owner||owner->followsDefault_.load())){
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && role == eConsole && state && state->followsDefault) {
             // Same code the write path reports when the device disappears; the
             // pipeline thread treats it as a recoverable endpoint loss.
-            error->store(AUDCLNT_E_DEVICE_INVALIDATED);
-            log::info("audio","default render endpoint changed; scheduling endpoint rebuild");
+            invalidate("default render endpoint changed");
         }
         return S_OK;
     }
 };
 void AudioRenderer::registerEndpointNotification(){
     if(!enum_||notifier_)return;
-    notifier_=new EndpointNotifier(&lastError_,this);
+    auto shared=std::make_shared<EndpointNotifier::State>();
+    shared->owner=this;
+    shared->deviceId=deviceId_;
+    shared->preferredId=preferredId_;
+    shared->followsDefault=followsDefault_.load();
+    shared->onFallback=onFallback_.load();
+    notifier_=new EndpointNotifier(std::move(shared));
     const HRESULT hr=enum_->RegisterEndpointNotificationCallback(notifier_);
-    if(FAILED(hr)){log::warn("audio",std::format("RegisterEndpointNotificationCallback hr=0x{:08X}; device changes recover on the next write error",unsigned(hr)));notifier_->Release();notifier_=nullptr;}
+    if(FAILED(hr)){
+        log::warn("audio",std::format("RegisterEndpointNotificationCallback hr=0x{:08X}; device changes recover on the next write error",unsigned(hr)));
+        notifier_->detach();
+        notifier_->Release();
+        notifier_=nullptr;
+    }
 }
 void AudioRenderer::unregisterEndpointNotification(){
     if(!notifier_)return;
+    // Detach before unregistering so any in-flight MMDevApi callback stops
+    // touching AudioRenderer immediately without holding state->mutex across COM.
+    notifier_->detach();
     if(enum_)enum_->UnregisterEndpointNotificationCallback(notifier_);
-    notifier_->Release();notifier_=nullptr;
+    notifier_->Release();
+    notifier_=nullptr;
 }
 void AudioRenderer::recordPcm(const float* samples,size_t frames,const AudioFormat& format,int64_t estimatedUs,bool withoutOutput)
 {
@@ -1256,21 +1351,53 @@ uint64_t AudioRenderer::framesWritten() const { return framesWritten_; }
 
 void AudioRenderer::shutdown()
 {
-    std::lock_guard endpointLock(endpointMutex_);
-    if (client_) { (void)client_->Stop(); (void)client_->Reset(); }
+    EndpointNotifier* notifier = nullptr;
+    IMMDeviceEnumerator* enumerator = nullptr;
+    IAudioClock* clock = nullptr;
+    IAudioRenderClient* render = nullptr;
+    IAudioClient* client = nullptr;
+    IMMDevice* device = nullptr;
+    SwrContext* channelMix = nullptr;
+    HANDLE event = nullptr;
+    bool comInited = false;
+    {
+        std::lock_guard endpointLock(endpointMutex_);
+        running_ = false;
+        started_ = false;
+        fading_ = false;
+        pausedEndpoint_ = false;
+        fadeInRemaining_ = 0;
+        liveGap_.reset();
+        bufferedMs_ = 0;
+        framesWritten_ = 0;
+        clockFrequency_ = 0;
+        timelineWriteFrame_ = 0;
+        {std::lock_guard lock(timelineMutex_);outputTimeline_.clear();timedPcm_=false;}
+        // Detach before dropping endpointMutex_ and calling COM unregister/release
+        // so readers (mediaTimeMs) never stall behind MMDevApi teardown and no
+        // lock inversion with MMDevApi callback threads is possible.
+        notifier = std::exchange(notifier_, nullptr);
+        if (notifier) notifier->detach();
+        enumerator = std::exchange(enum_, nullptr);
+        clock = std::exchange(clock_, nullptr);
+        render = std::exchange(render_, nullptr);
+        client = std::exchange(client_, nullptr);
+        device = std::exchange(device_, nullptr);
+        channelMix = std::exchange(channelMix_, nullptr);
+        event = std::exchange(event_, nullptr);
+        comInited = std::exchange(comInited_, false);
+    }
+    if (client) { (void)client->Stop(); (void)client->Reset(); }
+    if (notifier) {
+        if (enumerator) enumerator->UnregisterEndpointNotificationCallback(notifier);
+        notifier->Release();
+    }
     #define REL(x) if (x) { x->Release(); x = nullptr; }
-    unregisterEndpointNotification();
-    REL(clock_); REL(render_); REL(client_); REL(device_); REL(enum_);
-    swr_free(&channelMix_);
+    REL(clock); REL(render); REL(client); REL(device); REL(enumerator);
     #undef REL
-    if (event_ != nullptr) { CloseHandle(event_); event_ = nullptr; }
-    running_ = false;
-    started_ = false;
-    fading_=false;pausedEndpoint_=false;fadeInRemaining_=0;liveGap_.reset();
-    bufferedMs_=0;framesWritten_=0;clockFrequency_=0;
-    timelineWriteFrame_=0;
-    {std::lock_guard lock(timelineMutex_);outputTimeline_.clear();timedPcm_=false;}
-    if (comInited_) { CoUninitialize(); comInited_ = false; }
+    swr_free(&channelMix);
+    if (event != nullptr) CloseHandle(event);
+    if (comInited) CoUninitialize();
 }
 
 void AudioRenderer::setPaused(bool value)
@@ -1345,6 +1472,7 @@ void AudioPipeline::runOnAudioThread(AudioRenderer* renderer, bool ownEndpoint, 
             const auto tb=fmt_->streams[seekStream]->time_base;
             const int64_t tbTarget=av_rescale_q(int64_t(target*1000)+startTimeUs_,{1,1000000},tb);
             int result=av_seek_frame(fmt_,seekStream,tbTarget,AVSEEK_FLAG_BACKWARD);
+            bitrate_.reset(startTimeUs_, int64_t(target * 1000));
             // B 站这类 DASH 源的音轨是单独的 m4a，容器里没有视频流，而它的 duration
             // 元数据只覆盖 sidx 声明的范围（实测标称十几秒，视频本体 97 秒）。往后拖时
             // av_seek_frame 会拿这个错误时长判断越界，直接返回 AVERROR_EOF；上层每
@@ -1539,7 +1667,7 @@ void AudioPipeline::runOnAudioThread(AudioRenderer* renderer, bool ownEndpoint, 
         if (needAnchor && endpointReady) {
             // Shared session whose first PCM had not arrived at start-up: nothing may reach the
             // endpoint before it is anchored to the first sample's PTS.
-            if (bufferedMs() >= kAudioLowWatermarkMs && headPtsMs() >= 0.0) {
+            if (bufferedMs() >= kAudioLowWatermarkMs && std::isfinite(headPtsMs())) {
                 needAnchor = false;
                 pauseApplied = shouldPause();
                 if (!renderer->startAnchored(*this,pauseApplied)) recovering(renderer->lastError());

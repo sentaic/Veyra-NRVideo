@@ -12,14 +12,20 @@
 #include <memory>
 #include <optional>
 #include "veyra/engine/EnhancementSettings.h"
+// IptvHlgMode: the "HLG auto-detect" level carried in PlayerOptions.
+#include "veyra/source/FileColorOverride.h"
 #include "veyra/engine/EffectChain.h"
 #include "veyra/engine/PresentationSettings.h"
 #include "veyra/diagnostics/FrameMetrics.h"
 #include "veyra/engine/PreviewView.h"
+#include "veyra/engine/IdleWake.h"
 #include "veyra/engine/EngineWatchdog.h"
 #include "veyra/sink/CaptureAudioSession.h"
 #include "veyra/sink/HdmiBitstreamOutput.h"
 #include "veyra/remoteplay/SessionInbox.h"
+#ifdef VEYRA_ENABLE_REMOTEPLAY
+#include "veyra/remoteplay/GyroToStick.h"
+#endif
 #ifdef VEYRA_ENABLE_MOONLIGHT
 #include "veyra/source/MoonlightSessionSource.h"
 #endif
@@ -34,6 +40,7 @@
 #include "veyra/engine/ExportOptions.h"
 #include "veyra/engine/LiveRecorder.h"
 #include "veyra/engine/VirtualCamera.h"
+#include "veyra/engine/GpuOverlay.h"
 #include "veyra/engine/ScreenTextCapture.h"
 #include "veyra/engine/ConsoleAimReadback.h"
 #include "veyra/engine/DisplayStateService.h"
@@ -62,14 +69,15 @@ struct PlayerOptions { bool nr=false,sr=false,fg=false,realtime=true; uint32_t f
     // no audio track, so the audio pipeline opens this instead.
     std::wstring audioPath;
     // "HLG auto-detect" (issue #350). Off by default; on means a BT.2020 NCL stream
-    // above 8 bits with no declared transfer is read as HLG.
-    bool iptvHlgCompatibility = false;
+    // above 8 bits with no declared transfer is read as HLG. The 8-bit level also
+    // accepts 8-bit BT.2020 NCL streams (carrier IPTV transcodes).
+    source::IptvHlgMode iptvHlgMode = source::IptvHlgMode::Off;
     EnhancementSettings snapshot()const{auto s=settings;s.nr=nr;s.sr=sr;s.multiplier=fg?fgMultiplier:1;s.nrPolicy=realtime?(settings.nrPolicy==pipeline::NrSizePolicy::Native?pipeline::NrSizePolicy::Realtime:settings.nrPolicy):pipeline::NrSizePolicy::Native;return s;}
     static PlayerOptions from(EnhancementSettings s,std::optional<ChainRuntimeOrder> order=std::nullopt,const PlayerOptions* keep=nullptr){
         PlayerOptions o;o.nr=s.nr;o.sr=s.sr;o.fg=s.multiplier>1;o.fgMultiplier=std::max(2u,s.multiplier);o.realtime=s.nrPolicy!=pipeline::NrSizePolicy::Native;o.settings=s;o.nodeOrder=order;
         // Per-open state that EnhancementSettings does not carry: a rebuild would
         // otherwise drop the DASH audio address and the site's request headers.
-        if(keep){o.deinterlace=keep->deinterlace;o.audioPath=keep->audioPath;o.network.requestHeaders=keep->network.requestHeaders;o.network.userAgent=keep->network.userAgent;o.iptvHlgCompatibility=keep->iptvHlgCompatibility;}
+        if(keep){o.deinterlace=keep->deinterlace;o.audioPath=keep->audioPath;o.network.requestHeaders=keep->network.requestHeaders;o.network.userAgent=keep->network.userAgent;o.iptvHlgMode=keep->iptvHlgMode;}
         return o;}
 };
 enum class TransportState { Empty, Opening, Playing, Paused, Ended, Stopping, Failed };
@@ -118,6 +126,7 @@ struct PlayerSnapshot {
     uint64_t nrReuseFrames=0;
     std::string nrReuseUnavailable;
     bool videoHdrActive=false; // TrueHDR actually running this graph (needs an HDR display path)
+    bool hdrOutput=false; // True while the active graph outputs an HDR swapchain (HDR10 or scRGB)
     std::wstring backendWarning;
     bool nrPreparing=false;
     std::wstring sourceNotice;
@@ -148,6 +157,9 @@ struct PlayerSnapshot {
     // Source geometry for the UI: coded size and the container's display aspect
     // ratio (0 = use coded size). Known at open time, before the first frame.
     uint32_t sourceWidth=0,sourceHeight=0;
+    std::string sourceVideoCodec;
+    bool sourceDeinterlaced=false,captureCardInput=false;
+    uint64_t inputVideoBps=0,inputAudioBps=0;
     bool sourceHdr=false;
     // Where the source's transfer came from (vui / fallback / iptv-hlg / manual), so
     // the colour panel can say why a stream reads as SDR.
@@ -190,6 +202,7 @@ struct PlayerSnapshot {
     std::optional<double> submissionLow1Fps; // 1% low of the presents, as an overlay reports it
     bool scanoutStatsSupported=false;
     bool scanoutComposed=false;
+    bool scanoutSlotCountsKnown=false;
     std::optional<double> scanoutFps;
     std::optional<double> scanoutLow1Fps;        // raw single-frame DXGI 1% low (diagnostics / reports)
     std::optional<double> scanoutDisplayLow1Fps; // 4-frame DXGI micro-window 1% low (live UI / OSD)
@@ -252,7 +265,8 @@ struct PlayerSnapshot {
     int fgMultiFrameMax=0;
     bool fgCapabilityKnown=false;
     // DLSS-G performance mode of the active graph (EnhanceGraph::dlssgLiteState):
-    // 0 not requested, 1 active, 2 runtime missing, 3 GPU keeps the default runtime.
+    // 0 not requested, 1 active, 2 runtime missing, 3 GPU keeps the stock
+    // runtime, 4 performance runtime rejected and the stock runtime is in use.
     uint32_t dlssgLiteState=0;
     // True when the active graph is running VFG via the DirectML + HLSL optimized engine.
     bool vfgDmlActive=false;
@@ -304,6 +318,7 @@ public:
     remoteplay::ControllerFeedback remotePlayFeedback();
     void remotePlayController(const remoteplay::ControllerState&);
     bool remotePlayMappedController(uint64_t destination, std::weak_ptr<remoteplay::MappedController>);
+    void setRemotePlayGyroToStick(const remoteplay::GyroToStick::Config&, const remoteplay::AimCurve& = {});
     bool remotePlayInputActive() const;
     void setRemotePlayTouchpadPressOnly(bool enabled);
     void remotePlayMicrophoneMuted(bool muted);
@@ -364,7 +379,7 @@ public:
 #endif
     void stop();
     sink::HdmiBitstreamOutput& hdmiBitstream() { return *hdmiBitstream_; }
-    void comparison(int mode,bool base,float split=.5f){comparisonMode_=mode;comparisonBase_=base;comparisonSplit_=std::clamp(split,0.0f,1.0f);}
+    void comparison(int mode,bool base,float split=.5f){comparisonMode_=mode;comparisonBase_=base;comparisonSplit_=std::clamp(split,0.0f,1.0f);idleWake_.notify();}
     void pause(bool p);
     bool setPlaybackRate(double rate);
     void setFullscreenMemoryProtection(bool enabled);
@@ -372,14 +387,14 @@ public:
     void setDisplayProcessing(bool enabled){displayProcessing_=enabled;}
     void setFullscreenFrameStats(int corner){fullscreenFrameStatsCorner_=corner;}
     void observeHdrCoverage(bool on){hdrCoverageObserved_=on;}
-    void previewView(PreviewView view){if(!std::isfinite(view.zoom)||!std::isfinite(view.centerX)||!std::isfinite(view.centerY)||!std::isfinite(view.displayAspect)||view.displayAspect<0||view.mode<0||view.mode>PreviewView::kAdaptiveWideMode)return;std::lock_guard lock(mutex_);view.zoom=std::clamp(view.zoom,.05f,64.0f);view.adaptivePreservation=std::clamp(view.adaptivePreservation,0,100);view.adaptiveZoom=std::clamp(view.adaptiveZoom,0,15);if(view.displayAspect==0)view.displayAspect=previewView_.displayAspect;view.rotationDegrees=previewView_.rotationDegrees;view.userQuarterTurns=previewView_.userQuarterTurns;previewView_=view;}
-    bool rotatePreviewClockwise(uint64_t session){std::lock_guard lock(mutex_);if(session!=snapshot_.sessionId||(!snapshot_.running&&!snapshot_.image))return false;previewView_.rotateClockwise();return true;}
+    void previewView(PreviewView view){if(!std::isfinite(view.zoom)||!std::isfinite(view.centerX)||!std::isfinite(view.centerY)||!std::isfinite(view.displayAspect)||view.displayAspect<0||view.mode<0||view.mode>PreviewView::kAdaptiveWideMode)return;std::lock_guard lock(mutex_);view.zoom=std::clamp(view.zoom,.05f,64.0f);view.adaptivePreservation=std::clamp(view.adaptivePreservation,0,100);view.adaptiveZoom=std::clamp(view.adaptiveZoom,0,15);if(view.displayAspect==0)view.displayAspect=previewView_.displayAspect;view.rotationDegrees=previewView_.rotationDegrees;view.userQuarterTurns=previewView_.userQuarterTurns;if(previewView_==view)return;previewView_=view;idleWake_.notify();}
+    bool rotatePreviewClockwise(uint64_t session){std::lock_guard lock(mutex_);if(session!=snapshot_.sessionId||(!snapshot_.running&&!snapshot_.image))return false;previewView_.rotateClockwise();idleWake_.notify();return true;}
     PreviewView previewView()const{std::lock_guard lock(mutex_);return previewView_;}
     void setVolume(float gain,bool mute);
     // Local capture monitoring only. Recording takes PCM before this gain.
     void setCaptureAudioMonitoring(bool enabled);
     bool selectAudioTrack(uint64_t sessionId,int streamIndex);
-    void seek(double seconds){if(!std::isfinite(seconds)||seconds<0)return;std::lock_guard lock(mutex_);snapshot_.seekTarget=seconds;++snapshot_.seekRequested;seekSeconds_.store(seconds);}
+    void seek(double seconds){if(!std::isfinite(seconds)||seconds<0)return;std::lock_guard lock(mutex_);snapshot_.seekTarget=seconds;++snapshot_.seekRequested;seekSeconds_.store(seconds);idleWake_.notify();}
     // Busiest GPU engine utilisation in percent (< 0 unknown), from the UI's own sampler
     // thread (never the UI thread). Read by the engine's GPU overload guard.
     void reportGpuUtilization(double percent){gpuUtilization_.store(percent,std::memory_order_relaxed);}
@@ -391,12 +406,16 @@ public:
     // (LiveRecorder.h). Any thread; the file opens with the next presented
     // frame and is finished in the background.
     bool requestRecording(const RecordingSettings& options,std::wstring& error);
+    bool setRecordingPaused(bool paused);
     void stopRecording();
     RecordingStatus recordingSnapshot()const;
     bool setVirtualCamera(bool enabled,uint32_t fps,std::wstring& error);
+    void setVirtualCameraIncludeOverlays(bool enabled);
     bool uninstallVirtualCamera(std::wstring& error);
     bool installVirtualCamera(std::wstring& error);
     VirtualCameraStatus virtualCameraSnapshot()const;
+    OverlayStack& displayOverlays() noexcept { return displayOverlays_; }
+    OverlayStack& captureOverlays() noexcept { return captureOverlays_; }
     // On-screen text for live translation (ScreenTextCapture.h): while enabled, a
     // region of the presented picture is read by Windows OCR a few times a second.
     // Any thread.
@@ -437,6 +456,8 @@ private:
     std::shared_ptr<source::RemotePlaySessionSource> activeRemote_;
 #ifdef VEYRA_ENABLE_REMOTEPLAY
     std::shared_ptr<source::RemotePlaySessionSource> controlRemote_; // mutex_; PS5 手柄控制
+    remoteplay::GyroToStick::Config gyroToStickConfig_{};
+    remoteplay::AimCurve gyroAimCurve_{};
     uint64_t activeRemoteSessionId_=0,controlRemoteRequestId_=0; // mutex_
     std::atomic<uint64_t> controlRequestId_{0};
     RemoteStreamEndStatus remotePlayEndStatusLocked() const; // mutex_ held
@@ -457,6 +478,10 @@ private:
     std::wstring savePath_;
     uint64_t saveRevision_=0;
     sink::HdrScreenshotMode saveHdrMode_=sink::HdrScreenshotMode::AutoSdr;
+    // Declared before virtualCamera_ and worker_: outlives both the virtual
+    // camera's destructor and the engine thread's presenters.
+    OverlayStack displayOverlays_;
+    OverlayStack captureOverlays_;
     // Live recorder: every session's presenter records into it; it owns its
     // encoder and writer threads. Created before the engine thread starts.
     std::unique_ptr<LiveRecorder> recorder_=std::make_unique<LiveRecorder>();
@@ -470,7 +495,6 @@ private:
     ConsoleAimReadback aimReadback_;
     PresentCaptureFanout observedCaptures_{outputCaptures_,aimReadback_};
     PresentCaptureFanout captures_{recordingCaptures_,observedCaptures_};
-    // Declared before worker_: it outlives the engine thread's presenters.
     DisplayStateService displayStates_;
     std::thread worker_;
     std::unique_ptr<PreviewGpuSession> prewarmed_; // engine dispatcher only
@@ -494,6 +518,9 @@ private:
     std::atomic<bool> stop_{false},paused_{false},muted_{false};
     std::atomic<bool> captureAudioMonitoring_{true};
     std::shared_ptr<sink::HdmiBitstreamOutput> hdmiBitstream_;
+    // Wakes the paused/still-image loop early on a control call (pause, seek,
+    // settings, presentation, view, save, stop) instead of after its 50 ms poll.
+    IdleWake idleWake_;
     std::atomic<float> volume_{1};uint64_t sessionId_=0;
     std::atomic<double> seekSeconds_{-1};
     std::atomic<double> requestedPlaybackRate_{1};

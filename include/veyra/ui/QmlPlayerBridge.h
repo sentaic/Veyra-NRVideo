@@ -63,6 +63,8 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(bool doviP7Compose READ doviP7Compose WRITE setDoviP7Compose NOTIFY settingsChanged)
     Q_PROPERTY(bool doviFollowAverage READ doviFollowAverage WRITE setDoviFollowAverage NOTIFY settingsChanged)
     Q_PROPERTY(QString outputSummary READ outputSummary NOTIFY mediaStateChanged)
+    Q_PROPERTY(QVariantMap inputSignal READ inputSignal NOTIFY inputSignalChanged)
+    Q_PROPERTY(QString previewSummary READ previewSummary NOTIFY telemetryChanged)
     Q_PROPERTY(QString srStageSummary READ srStageSummary NOTIFY mediaStateChanged)
     Q_PROPERTY(QString srStageNote READ srStageNote NOTIFY mediaStateChanged)
     // True when SR is enabled on a >=4K video source without enlargement, Smart SR, or 1:1 Deblur.
@@ -140,12 +142,14 @@ class QmlPlayerBridge : public QObject {
     // list here could drift from what the package actually contains.
     Q_PROPERTY(QVariantList componentList READ componentList NOTIFY componentListChanged)
     Q_PROPERTY(QObject* updates READ updates CONSTANT)
+    Q_PROPERTY(QObject* gameSubUpdates READ gameSubUpdates CONSTANT)
     // 设置 → 关于 → 性能诊断 (PerfDiagnostics.h).
     Q_PROPERTY(QObject* perfDiagnostics READ perfDiagnostics CONSTANT)
 
     // --- capture dialog ----------------------------------------------------
     // Device and format lists come from the source's own enumeration, so the UI
     // can only offer what the machine actually reports.
+    Q_PROPERTY(QVariantList captureProfiles READ captureProfiles NOTIFY preferencesChanged)
     Q_PROPERTY(QVariantList captureDevices READ captureDevices NOTIFY captureChanged)
     Q_PROPERTY(QString captureDeviceId READ captureDeviceId WRITE setCaptureDeviceId NOTIFY captureChanged)
     Q_PROPERTY(QString captureDeviceLabel READ captureDeviceLabel NOTIFY captureChanged)
@@ -192,8 +196,8 @@ class QmlPlayerBridge : public QObject {
     // What the running source's transfer resolved to (vui / fallback / iptv-hlg /
     // manual), shown in the colour panel.
     Q_PROPERTY(QString fileColorSource READ fileColorSource NOTIFY snapshotChanged)
-    // "HLG auto-detect". Off by default; read at open.
-    Q_PROPERTY(bool iptvHlgCompatibility READ iptvHlgCompatibility WRITE setIptvHlgCompatibility NOTIFY captureChanged)
+    // "HLG auto-detect". 0 = off, 1 = on, 2 = on with 8-bit compatibility. Read at open.
+    Q_PROPERTY(int iptvHlgMode READ iptvHlgMode WRITE setIptvHlgMode NOTIFY captureChanged)
     Q_PROPERTY(double captureRequestedFps READ captureRequestedFps WRITE setCaptureRequestedFps NOTIFY captureChanged)
     Q_PROPERTY(int captureAudioIngress READ captureAudioIngress WRITE setCaptureAudioIngress NOTIFY settingsChanged)
     Q_PROPERTY(int captureBufferMode READ captureBufferMode WRITE setCaptureBufferMode NOTIFY settingsChanged)
@@ -230,10 +234,15 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(int subtitleBottomInset READ subtitleBottomInset WRITE setSubtitleBottomInset NOTIFY subtitlesChanged)
     Q_PROPERTY(bool gameSubEnabled READ gameSubEnabled WRITE setGameSubEnabled NOTIFY gameSubChanged)
     Q_PROPERTY(QString gameSubStatus READ gameSubStatus NOTIFY gameSubChanged)
-    Q_PROPERTY(QString gameSubDatabaseName READ gameSubDatabaseName NOTIFY gameSubChanged)
-    Q_PROPERTY(QString gameSubDirectory READ gameSubDirectory NOTIFY gameSubChanged)
+    Q_PROPERTY(QVariantMap gameSubCaption READ gameSubCaption NOTIFY gameSubChanged)
+    Q_PROPERTY(QVariantMap gameSubMusic READ gameSubMusic NOTIFY gameSubChanged)
+    Q_PROPERTY(QVariantMap gameSubPolice READ gameSubPolice NOTIFY gameSubChanged)
+    Q_PROPERTY(QUrl gameSubHudSource READ gameSubHudSource NOTIFY gameSubChanged)
     Q_PROPERTY(int gameSubOffsetMs READ gameSubOffsetMs WRITE setGameSubOffsetMs NOTIFY preferencesChanged)
     Q_PROPERTY(int gameSubDisplayMode READ gameSubDisplayMode WRITE setGameSubDisplayMode NOTIFY preferencesChanged)
+    Q_PROPERTY(int gameSubNpcMode READ gameSubNpcMode WRITE setGameSubNpcMode NOTIFY preferencesChanged)
+    Q_PROPERTY(QString gameSubDatabaseName READ gameSubDatabaseName NOTIFY gameSubChanged)
+    Q_PROPERTY(QString gameSubDirectory READ gameSubDirectory NOTIFY gameSubChanged)
 
     // --- ps5 dialog --------------------------------------------------------
     Q_PROPERTY(QString remotePlayHost READ remotePlayHost WRITE setRemotePlayHost NOTIFY settingsChanged)
@@ -243,6 +252,9 @@ class QmlPlayerBridge : public QObject {
     // wake, stream profile, decode/sampling, view-only, login PIN, controller
     // forwarding and gyro calibration. `ps5` carries the form state.
     Q_PROPERTY(QVariantMap ps5 READ ps5 NOTIFY ps5Changed)
+    // Physical pad -> console buttons, shared by PS5, Xbox and Moonlight. Index
+    // matches SDL_GamepadButton. 0 means the physical button is not forwarded.
+    Q_PROPERTY(QVariantList gamepadButtonMap READ gamepadButtonMap NOTIFY gamepadButtonMapChanged)
     Q_PROPERTY(QVariantMap ps5LoginPrompt READ ps5LoginPrompt NOTIFY ps5LoginPromptChanged)
     Q_PROPERTY(bool ps5VideoActive READ ps5VideoActive NOTIFY mediaStateChanged)
     Q_PROPERTY(QVariantList ps5Profiles READ ps5Profiles NOTIFY ps5Changed)
@@ -252,6 +264,7 @@ class QmlPlayerBridge : public QObject {
     // enabled, background, state: off|starting|connected|pin|recovering|failed|
     // nopair, message, keepaliveFps (-1 = not yet), pad, gyro, touch}
     Q_PROPERTY(QVariantMap ps5Control READ ps5Control NOTIFY ps5ControlChanged)
+    Q_PROPERTY(QVariantMap ps5GyroAim READ ps5GyroAim NOTIFY ps5GyroAimChanged)
     // PC streaming (Moonlight / Sunshine): hosts, pairing, apps and stream settings live in
     // `moonlight` (null when the build has no Moonlight); capture state and the stats overlay here.
     Q_PROPERTY(QObject* moonlight READ moonlightModel CONSTANT)
@@ -268,6 +281,7 @@ class QmlPlayerBridge : public QObject {
     // validated key by key in setPreference(); anything unknown is refused.
     Q_PROPERTY(QVariantMap preferences READ preferences NOTIFY preferencesChanged)
     Q_PROPERTY(bool launchAtLogin READ launchAtLogin NOTIFY launchAtLoginChanged)
+    Q_PROPERTY(QString gpuPriorityMode READ gpuPriorityMode NOTIFY preferencesChanged)
     Q_PROPERTY(QString gpuPriorityStatus READ gpuPriorityStatus NOTIFY preferencesChanged)
     Q_PROPERTY(bool enhancementPrewarmAvailable READ enhancementPrewarmAvailable CONSTANT)
     // The interface language in use after "auto" is resolved;
@@ -304,6 +318,8 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(QString dataDirectory READ dataDirectory CONSTANT)
     // Rebindable shortcuts: action -> key sequence text (defaults merged in).
     Q_PROPERTY(QVariantMap shortcuts READ shortcuts NOTIFY preferencesChanged)
+    // A text field in any Veyra window has keyboard focus: hotkeys stand aside.
+    Q_PROPERTY(bool textInputFocused READ textInputFocused NOTIFY textInputFocusChanged)
     // The interface scale chosen for the next start (0 = follow Windows).
     Q_PROPERTY(int uiScaleActive READ uiScaleActive CONSTANT)
     Q_PROPERTY(bool obsGameCaptureActive READ obsGameCaptureActive CONSTANT)
@@ -558,6 +574,8 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(bool dlssgLite READ dlssgLite WRITE setDlssgLite NOTIFY settingsChanged)
     // VFG 自动调控: EnhancementSettings::vfgAutoRegulate.
     Q_PROPERTY(bool vfgAutoRegulate READ vfgAutoRegulate WRITE setVfgAutoRegulate NOTIFY settingsChanged)
+    // 补帧丝滑: EnhancementSettings::fgSmooth.
+    Q_PROPERTY(bool fgSmooth READ fgSmooth WRITE setFgSmooth NOTIFY settingsChanged)
     // 自适应倍率 / 帧节奏修复 / HUD 自动锁定 (ported from PushFPS): EnhancementSettings::
     // fgAdaptive, pacingRepair and hudLock, global controls kept in shell preferences.
     Q_PROPERTY(bool fgAdaptive READ fgAdaptive WRITE setFgAdaptive NOTIFY settingsChanged)
@@ -685,6 +703,7 @@ class QmlPlayerBridge : public QObject {
     // --- dialogs the UI opens ----------------------------------------------
     Q_PROPERTY(QVariantList recentFiles READ recentFiles NOTIFY recentFilesChanged)
     Q_PROPERTY(QObject* playlist READ playlist CONSTANT)
+    Q_PROPERTY(bool m3uBusy READ m3uBusy NOTIFY m3uStateChanged)
     Q_PROPERTY(QVariantList presets READ presets NOTIFY presetsChanged)
     // The name of the preset currently in effect, or "自定义" when the
     // settings no longer match any stored preset. Derived, never guessed.
@@ -697,6 +716,7 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(QString captureSessionSummary READ captureSessionSummary NOTIFY mediaStateChanged)
     Q_PROPERTY(QString colorStatus READ colorStatus NOTIFY mediaStateChanged)
     Q_PROPERTY(QString videoHdrStatus READ videoHdrStatus NOTIFY mediaStateChanged)
+    Q_PROPERTY(bool hdrOutputActive READ hdrOutputActive NOTIFY mediaStateChanged)
 
     // --- export ------------------------------------------------------------
     // Backed by the real ExportJobManager: state, progress and encoded counts come
@@ -762,10 +782,16 @@ class QmlPlayerBridge : public QObject {
 
 public:
     QObject* playlist() const;
+    bool m3uBusy() const;
     Q_INVOKABLE void showPlaylist();
     Q_INVOKABLE bool playAdjacentTrack(int delta);
     Q_INVOKABLE void addPlaylistFilesDialog();
     Q_INVOKABLE void addPlaylistFolderDialog();
+    Q_INVOKABLE void importM3uFileDialog();
+    Q_INVOKABLE bool importM3uFile(const QString& path, bool autoPlayFirst = false);
+    Q_INVOKABLE bool importM3uUrl(const QString& address, bool autoPlayFirst = false);
+    Q_INVOKABLE bool refreshM3uSource(const QString& sourceId);
+    Q_INVOKABLE bool removeM3uSource(const QString& sourceId);
     Q_INVOKABLE void openDroppedUrls(const QList<QUrl>& urls);
     bool amdNrGpu() const;
     QVariantMap effectCapabilities() const;
@@ -785,6 +811,8 @@ public:
     ~QmlPlayerBridge() override;
 
     QString outputSummary() const;
+    QVariantMap inputSignal() const;
+    QString previewSummary() const;
     QString srStageSummary() const;
     QString srStageNote() const;
     bool srUnscaled4kNotice() const;
@@ -908,8 +936,8 @@ public:
     int captureColorRange() const;
     // Resolved colour source of the running source, and the "HLG auto-detect" switch.
     QString fileColorSource() const;
-    bool iptvHlgCompatibility() const;
-    void setIptvHlgCompatibility(bool on);
+    int iptvHlgMode() const;
+    void setIptvHlgMode(int mode);
     void setCaptureColorRange(int value);
     double captureRequestedFps() const;
     void setCaptureRequestedFps(double value);
@@ -924,6 +952,10 @@ public:
     // Declared here, in the public section: a Q_INVOKABLE above `public:` is
     // private to QML ("is not a function").
     Q_INVOKABLE void refreshCaptureTargets();
+    QVariantList captureProfiles() const;
+    Q_INVOKABLE bool saveCaptureProfile(const QString& name);
+    Q_INVOKABLE bool removeCaptureProfile(const QString& name);
+    Q_INVOKABLE bool loadCaptureProfile(const QString& name);
     Q_INVOKABLE void refreshCaptureDevices();
     bool captureVirtualAudioInstalled() const;
     bool captureVirtualAudioRemovalBlocked() const;
@@ -973,6 +1005,7 @@ public:
     QVariantList ps5Profiles() const;
     QObject* psnModel() const;
     QVariantMap ps5Control() const;
+    QVariantMap ps5GyroAim() const;
     QObject* moonlightModel() const;
     bool moonlightCaptured() const;
     QObject* ps5Input() const;
@@ -994,6 +1027,9 @@ public:
     uint64_t xboxInputTarget() const;
     Q_INVOKABLE void ps5Load();
     Q_INVOKABLE bool ps5Set(const QString& key, const QVariant& value);
+    QVariantList gamepadButtonMap() const;
+    Q_INVOKABLE bool setGamepadButton(int source, int target);
+    Q_INVOKABLE bool resetGamepadButtonMap();
     Q_INVOKABLE void ps5SelectProfile(const QString& id);
     Q_INVOKABLE void ps5Scan();
     Q_INVOKABLE void ps5Pair(const QString& pin);
@@ -1011,6 +1047,8 @@ public:
     Q_INVOKABLE void ps5Calibrate();
     // key: enabled | background (saved preferences ps5CaptureControl / ps5ControlBackground).
     Q_INVOKABLE void ps5ControlSet(const QString& key, const QVariant& value);
+    Q_INVOKABLE void ps5GyroAimSet(const QString& key, const QVariant& value);
+    Q_INVOKABLE void ps5L2AutoCalibrate();
     Q_INVOKABLE void ps5ControlRestart();
     QString remotePlayHost() const;
     void setRemotePlayHost(const QString& value);
@@ -1020,6 +1058,7 @@ public:
     QVariantMap preferences() const;
     bool launchAtLogin() const;
     Q_INVOKABLE void setLaunchAtLogin(bool enabled);
+    QString gpuPriorityMode() const;
     QString gpuPriorityStatus() const;
     bool enhancementPrewarmAvailable() const;
     QString uiLanguage() const;
@@ -1064,6 +1103,7 @@ public:
     // youtube, kofi) in the browser. The addresses live here; any other id does nothing.
     Q_INVOKABLE bool openSponsorLink(const QString& id);
     QObject* updates() const;
+    QObject* gameSubUpdates() const { return gameSubUpdates_; }
     QObject* perfDiagnostics() const;
     // The same object for main(): command-line automation and exit handling.
     PerfDiagnostics* diagnosticsSession() const { return perfDiagnostics_; }
@@ -1377,6 +1417,8 @@ public:
     void setDlssgLite(bool value);
     bool vfgAutoRegulate() const;
     void setVfgAutoRegulate(bool value);
+    bool fgSmooth() const;
+    void setFgSmooth(bool value);
     bool fgAdaptive() const;
     void setFgAdaptive(bool value);
     bool pacingRepair() const;
@@ -1403,6 +1445,11 @@ public:
     bool gameSubEnabled() const;
     void setGameSubEnabled(bool enabled);
     QString gameSubStatus() const;
+    QVariantMap gameSubCaption() const;
+    QVariantMap gameSubMusic() const;
+    QVariantMap gameSubPolice() const;
+    QUrl gameSubHudSource() const;
+    Q_INVOKABLE QVariantMap videoOverlayLayout(double width, double height, double pixelRatio) const;
     QString gameSubDatabaseName() const;
     QString gameSubDirectory() const;
     Q_INVOKABLE bool openGameSubDirectory() const;
@@ -1410,6 +1457,9 @@ public:
     void setGameSubOffsetMs(int offsetMs);
     int gameSubDisplayMode() const;
     void setGameSubDisplayMode(int mode);
+    int gameSubNpcMode() const;
+    void setGameSubNpcMode(int mode);
+
     void setVariableRefresh(bool value);
     int vrrState() const;
     QString vrrHint() const;
@@ -1548,6 +1598,7 @@ public:
     QString captureSessionSummary() const;
     QString colorStatus() const;
     QString videoHdrStatus() const;
+    bool hdrOutputActive() const;
 
     bool exportRunning() const;
     bool exportPaused() const;
@@ -1678,6 +1729,8 @@ public:
     QVariantMap virtualCameraState()const;
     int virtualCameraFps()const;
     void pollVirtualCamera();
+    Q_INVOKABLE bool setRecordingPaused(bool paused);
+    Q_INVOKABLE void excludeRecordingIndicator(QObject* window) const;
     Q_INVOKABLE bool stopRecording(const QString& source = QString());
     Q_INVOKABLE void toggleRecording(const QString& source = QString());
     Q_INVOKABLE void chooseRecordingDirectory();
@@ -1693,6 +1746,9 @@ public:
     Q_INVOKABLE void refreshMicrophones();
     bool recording() const;
     QVariantMap recordingState() const;
+    Q_INVOKABLE void updateDisplayHud(const QVariantMap& state);
+    Q_INVOKABLE void updateCaptureHud(const QVariantMap& state);
+    Q_INVOKABLE void updateRecordingHud(const QVariantMap& state);
     QString recordingDirectory() const;
     int recordingBitrateMbps() const;
     int recordingFpsLimit() const;
@@ -1747,6 +1803,15 @@ public:
     // Presets. A preset carries selected parts, so there is one preset concept,
     // not several.
     Q_INVOKABLE bool applyPresetIndex(int index);
+    // Enhancement hotkeys. Each goes through the existing setter and its
+    // validation, and confirms the result with a notice.
+    Q_INVOKABLE bool cyclePreset(int step);      // +1 next, -1 previous, same edit mode, wraps
+    Q_INVOKABLE bool cycleFgMultiplier();        // next of fgMultiplierChoices(), wraps
+    Q_INVOKABLE bool toggleFgHotkey();
+    Q_INVOKABLE bool toggleSrHotkey();
+    Q_INVOKABLE bool toggleNrHotkey();           // every NR layer, like the NR master switch
+    Q_INVOKABLE bool toggleCompare();            // off <-> the last compare view (only original by default)
+    bool textInputFocused() const;
     Q_INVOKABLE bool selectExportPreset(int index);
     Q_INVOKABLE bool savePresetAs(const QString& name, int contentsMask, bool nodeMode);
     Q_INVOKABLE bool deletePreset(int index);
@@ -1781,12 +1846,15 @@ signals:
     void startupFullscreenRequested();
 
     void playlistRequested();
+    void m3uStateChanged();
     void nodeAnchorsChanged();
     void ps5Changed();
+    void gamepadButtonMapChanged();
     void psnChanged();
     void ps5PairSaved();
     void ps5LoginPromptChanged();
     void ps5ControlChanged();
+    void ps5GyroAimChanged();
     void xboxControlChanged();
     void moonlightUiChanged();
     void imageBatchChanged();
@@ -1794,6 +1862,7 @@ signals:
     void subtitlesChanged();
     void subtitleTextChanged();
     void gameSubChanged();
+    void gameSubHudLoadFailed(const QString& message);
     void preferencesChanged();
     void launchAtLoginChanged();
     void recordingChanged();
@@ -1804,6 +1873,7 @@ signals:
     void colourLibraryChanged();
     // Emitted only when structural/media state changes (never 60 Hz frame ticks).
     void mediaStateChanged();
+    void inputSignalChanged();
     // Emitted at ~4 Hz (or on seek/pause) for timeline position/progress/speed.
     void playbackTickChanged();
     // Emitted at ~4 Hz (or on state/revision change) for FPS, stage timings and counters.
@@ -1843,6 +1913,7 @@ signals:
     // User-facing notices the UI shows as a transient message: a rejected
     // chain edit, an export that finished, a failed open.
     void notice(const QString& text, bool isError);
+    void textInputFocusChanged();
     void warningNotice(const QString& text);
     // A presentation-hooking overlay appeared in a run whose interface draws on the GPU
     // ("rtss": its OSD is kept out of this process; "nvidia": NVIDIA's in-game overlay and
@@ -1869,6 +1940,7 @@ private:
     bool dlaaAllowed();
     // 抖音直播伴侣 running (gfx/PresentationHooks.h): Realtime GPU priority is capped at
     // High while it runs and restored when it exits; 监控软件兼容 "off" leaves it alone.
+    void updateGameSubGpuPriorityCap();
     void updateLiveCompanionCompat();
     // O1: applies the GPU priority cap for Douyin live companion and OBS together.
     void applyCoRunningCap();
@@ -1890,6 +1962,9 @@ private:
     void applyAspect(bool force);
     void resumeSource(const QVariantMap& last, bool startupFullscreen);
     void openPath(const QString& path, bool startupFullscreen);
+    void openDirectPath(const QString& path, bool startupFullscreen);
+    bool importM3uFileInternal(const QString& path, bool autoPlayFirst, bool startupFullscreen);
+    bool importM3uUrlInternal(const QString& address, bool autoPlayFirst, bool fallbackDirectStream, bool startupFullscreen);
     void resumeCaptureSession(bool startupFullscreen);
     bool startCaptureSession(bool startupFullscreen);
     bool ps5Connect(bool startupFullscreen);
@@ -1911,6 +1986,8 @@ private:
     // Pushes a stored preference to whatever consumes it (subtitle overlay,
     // audio endpoint). Called after load and after every accepted change.
     void applyPreference(const QString& key);
+    void applySavedGamepadButtonMap();
+    bool commitGamepadButtonMap(const QVariantList& targets);
     // "自动" GPU priority: High in a window, Realtime in fullscreen (no-op for an explicit choice).
     void applyAutomaticGpuPriority();
     void scheduleEnhancementPrewarm();
@@ -1940,6 +2017,7 @@ private:
     void setupMoonlight();
 #endif
     void queryCapture(int kind, std::wstring device, bool startupFullscreen = false);
+    QString fgRateNotice(int multiplier) const;
     // Opens a device/stream URI (capture, screen) the way openPath opens a file.
     void openSourceUri(const std::wstring& uri, const std::wstring& label, bool screenFill = false,
                        bool startupFullscreen = false);
@@ -1947,12 +2025,14 @@ private:
     friend struct CaptureQueryBridgeTest;
     friend struct Ps5FormBridgeTest;
     friend struct RifeAvailabilityBridgeTest;
+    friend struct EnhancementHotkeyBridgeTest;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     QObject* nvidiaVrrProfile_ = nullptr;
     LiveTranslation* liveTranslation_ = nullptr;
     GameSubController* gameSub_ = nullptr;
     QObject* updates_ = nullptr;
+    QObject* gameSubUpdates_ = nullptr;
     PerfDiagnostics* perfDiagnostics_ = nullptr;
     void createPerfDiagnostics();
 };

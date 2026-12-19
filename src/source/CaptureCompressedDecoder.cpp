@@ -37,6 +37,32 @@ pipeline::ColorDescription resolveCompressedCaptureColor(AVFrame& frame,const pi
 
 namespace {
 
+// A UVC mode change can deliver the first USB payload of the old picture.
+// mjpegdec may conceal the missing rows and return a displayable frame.
+// Don't mistake an embedded thumbnail for the end of the outer JPEG.
+bool incompleteCaptureJpeg(const uint8_t* data, size_t bytes)
+{
+    if (bytes < 2 || data[0] != 0xff || data[1] != 0xd8) return false;
+    if (data[bytes - 2] == 0xff && data[bytes - 1] == 0xd9) return false;
+    // Some drivers pad after EOI. Walk markers only on this uncommon path.
+    size_t pos = 2;
+    while (pos < bytes) {
+        const auto* next = static_cast<const uint8_t*>(std::memchr(data + pos, 0xff, bytes - pos));
+        if (!next) break;
+        pos = size_t(next - data) + 1;
+        while (pos < bytes && data[pos] == 0xff) ++pos;
+        if (pos == bytes) break;
+        const uint8_t marker = data[pos++];
+        if (marker == 0xd9) return false;
+        if (marker == 0 || marker == 1 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        if (marker == 0xd8 || bytes - pos < 2) break;
+        const size_t length = (size_t(data[pos]) << 8) | data[pos + 1];
+        if (length < 2 || length > bytes - pos) break;
+        pos += length;
+    }
+    return true;
+}
+
 AVCodecID captureAvCodecId(CaptureCodec codec)
 {
     switch (codec) {
@@ -387,10 +413,17 @@ bool CaptureCompressedDecoder::decode(const uint8_t* data, size_t bytes, int64_t
             p.error.clear();
             return true;
         }
-        if (!p.fastMjpegFallbackLogged) {
-            p.fastMjpegFallbackLogged = true;
-            log::info("capture-decode", "fast MJPEG path declined frame format; falling back to FFmpeg mjpegdec");
-        }
+    }
+    // The fast decoder can prove it decoded every MCU even if only EOI is
+    // missing. Require the marker before falling back to a concealing decoder.
+    if (!receiveOnly && !p.stream && p.codec == CaptureCodec::Mjpeg && incompleteCaptureJpeg(data, bytes)) {
+        p.error = "discarded an incomplete MJPEG capture frame";
+        ++p.failures;
+        return false;
+    }
+    if (!receiveOnly && p.fastMjpeg && !p.fastMjpegFallbackLogged) {
+        p.fastMjpegFallbackLogged = true;
+        log::info("capture-decode", "using FFmpeg mjpegdec for this MJPEG payload");
     }
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!receiveOnly) {

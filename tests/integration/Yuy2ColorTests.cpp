@@ -490,7 +490,19 @@ bool mjpegRange(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& ring,const wc
     if(!buffer)return false;
     buffer->format=AV_PIX_FMT_NV12;buffer->width=w;buffer->height=h;
     AVFrame* frame=nullptr;bool hardware=false;
-    if(av_frame_get_buffer(buffer,32)<0||!decoder.decode(encoded.data(),encoded.size(),1,buffer,&frame,hardware)){
+    if(av_frame_get_buffer(buffer,32)<0){av_frame_free(&buffer);return false;}
+    auto partial=encoded;
+    partial.resize(partial.size()/2);
+    // A complete thumbnail in APP1 does not complete the main scan.
+    if(partial.size()<2){av_frame_free(&buffer);return false;}
+    partial.insert(partial.begin()+2,{0xff,0xe1,0,6,0xff,0xd8,0xff,0xd9});
+    if(decoder.decode(partial.data(),partial.size(),0,buffer,&frame,hardware)||frame||
+       decoder.framesDecoded()!=0||decoder.decodeFailures()!=1){
+        av_frame_free(&buffer);return false;
+    }
+    auto padded=encoded;
+    padded.insert(padded.end(),16,0);
+    if(!decoder.decode(padded.data(),padded.size(),1,buffer,&frame,hardware)){
         av_frame_free(&buffer);return false;
     }
     pipeline::EnhanceGraphDesc desc;

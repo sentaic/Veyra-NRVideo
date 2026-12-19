@@ -38,6 +38,22 @@ extern "C" {
 #include <algorithm>
 namespace veyra::source {
 namespace {
+// avcodec_open2 can accept a device for a software-only decoder. Its first
+// packet then fails format selection, forcing a reopen that loses the start
+// of non-seekable inputs. Check the exact surface this player can import.
+bool offersHardwareOutput(AVCodecID id, bool useD3D11)
+{
+    const AVCodec* codec = avcodec_find_decoder(id);
+    if (codec == nullptr) return false;
+    const auto device = useD3D11 ? AV_HWDEVICE_TYPE_D3D11VA : AV_HWDEVICE_TYPE_D3D12VA;
+    const auto format = useD3D11 ? AV_PIX_FMT_D3D11 : AV_PIX_FMT_D3D12;
+    for (int index = 0; const auto* config = avcodec_get_hw_config(codec, index); ++index) {
+        if (config->device_type == device && config->pix_fmt == format
+            && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) return true;
+    }
+    return false;
+}
+
 // Custom (P5): dump the RPU compositing parameters of the first frames so the
 // BL+EL reconstruction can be prototyped and validated outside the renderer.
 // Gated by VEYRA_DOVI_MAPPING_DUMP=<path>; never on in production.
@@ -930,7 +946,11 @@ bool MediaFileSource::open(const SourceOpenDesc& desc)
         // The D3D11VA path decodes on its own device and shares the surfaces as
         // NT handles, so a failure there can only cost a software fallback.
         const bool interlaced=params->field_order!=AV_FIELD_UNKNOWN&&params->field_order!=AV_FIELD_PROGRESSIVE;
-        if (params->codec_id == AV_CODEC_ID_HEVC||interlaced) {
+        const bool useD3D11 = params->codec_id == AV_CODEC_ID_HEVC || interlaced;
+        if (!offersHardwareOutput(params->codec_id, useD3D11)) {
+            veyra::log::info("source-file", std::format("no {} output for codec={}",
+                useD3D11 ? "D3D11VA" : "D3D12VA", avcodec_get_name(params->codec_id)));
+        } else if (useD3D11) {
             decoderOpen = decoder_.openD3D11VA(params, demuxer_.videoTimeBaseNum(),
                 demuxer_.videoTimeBaseDen(), desc.d3d12AdapterLuid,
                 static_cast<ID3D12Device*>(desc.d3d12Device));

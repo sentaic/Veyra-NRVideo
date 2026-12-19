@@ -5,7 +5,8 @@
 - GPU 尚未读完时，备用内存分配失败会使采集线程继续写原缓冲区。原生采集、单线程和并行 MJPEG 现均丢弃这一帧并归还缓冲区，转换路径同样检查分配结果。
 - 用 MSVC、FFmpeg 9.0.2 头文件和本机缓存的 avutil 61 编译 `tests/unit/CaptureUploadFrameTests.cpp`。通过未完成的 D3D12 WARP 栅栏和进程内分配限额复现旧版覆盖。新代码的 NV12、YUY2 保护、备用内存和栅栏完成后恢复直写均通过。两个采集源文件和 YUY2 集成测试通过 MSVC `/Zs`，未连接实机。
 - `veyra_fast_mjpeg_tests --bench` 对照 libjpeg 生成和解码的 4:4:4、4:2:2、4:2:0 三组样本，亮度最大差 1，色块内部色度相同。后两组含重启标记，1、2、4、8 线程输出逐字节一致。
-- 本机无原 E 盘，临时编译目录位于 `out/build/ocap-review-20261219`。未完成带 Qt、厂商 SDK 和真实显示输出的整机验证，未推送或发布。
+- 旧版进程退出回调能重新启动已经关闭的日志线程，最小用例返回 12。保留终止标志后，`cmake --build out/build/x64-release --target veyra_logger_tests --parallel 2` 和独立日志测试通过 18 项，退出回调检查返回 0。
+- 本机无原 E 盘，临时编译目录位于 `out/build/ocap-review-20261219`，检查时共约 6.5 MiB。未完成带 Qt、厂商 SDK 和真实显示输出的整机验证，未推送或发布。
 
 ## 2026-12-05 Veyra 2.2.4 正式发布
 

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <io.h>
@@ -18,6 +19,15 @@ static std::string read(const std::filesystem::path& p){std::ifstream f(p,std::i
 
 int wmain(int argc,wchar_t** argv){
     if(argc!=2)return 2;
+    // atexit runs in reverse order. This callback runs after the singleton
+    // has drained its writer and must not be able to launch a new one.
+    if(std::atexit([]{
+        if(veyra::Logger::instance().startAsync()){
+            std::fprintf(stderr,"FAIL logger restarted during exit\n");
+            std::_Exit(12);
+        }
+    })!=0)return 5;
+    if(!veyra::Logger::instance().startAsync())return 6;
     const std::filesystem::path out=argv[1];std::filesystem::create_directories(out);
     int failures=0;
     const auto check=[&](bool ok,const char* label){std::printf("%s %s\n",ok?"PASS":"FAIL",label);failures+=!ok;};

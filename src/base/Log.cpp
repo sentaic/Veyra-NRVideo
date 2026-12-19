@@ -192,8 +192,10 @@ bool Logger::startAsync()
 {
     std::lock_guard lock(mutex_);
     if(async_)return true;
-    if(writer_.joinable())return false;
-    stopping_=false;
+    // shutdown() moves the writer out before joining. Restarting in that
+    // window would clear the stop request while the previous writer needs it.
+    // Only destruction or process exit shuts down the logger.
+    if(stopping_ || writer_.joinable())return false;
     try{writer_=std::thread([this]{writerLoop();});async_=true;return true;}
     catch(...){return false;}
 }

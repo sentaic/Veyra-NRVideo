@@ -108,14 +108,18 @@ jobs:
           C:\v\bootstrap-vcpkg.bat -disableMetrics
           python scripts/ci/make-ffmpeg-overlay.py C:\v . C:\vcpkg-overlay
           $all = (Get-ChildItem C:\vcpkg-overlay -Recurse -File | Sort-Object FullName | Get-FileHash | ForEach-Object Hash) -join ''
-          "OVERLAY_HASH=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($all))))" >> $env:GITHUB_ENV
+          # A toolchain update changes vcpkg's ABI. Give the new packages
+          # their own key so a stale cache hit cannot suppress the save.
+          $compiler = (Get-FileHash -LiteralPath (Get-Command cl.exe).Source).Hash
+          $inputs = $all, $compiler, $env:VCToolsVersion, $env:WindowsSDKVersion -join '|'
+          "VCPKG_INPUT_HASH=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($inputs))))" >> $env:GITHUB_ENV
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: C:\vcache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_INPUT_HASH }}-v2
 
       - name: Build FFmpeg 9.0.2 (slices256, deinterlace, D3D12VA reference pool), dav1d, zlib and libass
         env:
@@ -137,7 +141,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: C:\vcache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_INPUT_HASH }}-v2
 
       - name: Stage CUDA driver headers (native VFG and VFX SR)
         run: |

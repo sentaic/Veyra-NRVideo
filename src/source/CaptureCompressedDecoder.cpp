@@ -223,7 +223,11 @@ struct CaptureCompressedDecoder::Impl {
         }
         if (planarToNv12(frame, target)) { copyFrameProperties(frame, target, true); return true; }
         // swscale cannot supply the analysis pixels of an upload-backed target.
-        pipeline::useCaptureUploadCpuPlanes(*target);
+        if (!pipeline::useCaptureUploadCpuPlanes(*target)) {
+            error = "CPU conversion buffer allocation failed";
+            ++failures;
+            return false;
+        }
         sws = sws_getCachedContext(sws, frame.width, frame.height, sourceFormat,
             outputWidth, outputHeight, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (sws == nullptr) {

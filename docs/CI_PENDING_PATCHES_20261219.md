@@ -1,5 +1,7 @@
 # CI-Only Pending Patches & Shader Audit (2026-12-19)
 
+> Follow-up on 2026-12-19. Patch 1 is fixed on the local capture branch. The WARP test reproduced the overwrite before the change and passed for NV12 and YUY2 afterwards. Full player validation is still pending. The remainder describes the original review.
+
 - **Repository / Branch**: `Veyra-NRVideo` on `feat/fast-mjpeg-parallel` @ `18a3f19` (3 unpushed commits ahead of `fork/feat/fast-mjpeg-parallel` `cd1ec54`: `e77df27`, `38c3321`, `18a3f19`; Wave 3 edits pending commit in working tree).
 - **Why deferred**: The local Windows host has no Qt 6.8, FFmpeg (`VEYRA_FFMPEG_ROOT`), DLSS/NVOF/CUDA SDKs, libdovi, or Linux `libobs-dev`. None of the C/C++/QML/CMake files below were modified here because they must be compiled and verified on CI (or a full SDK workstation). (Wave 3 directly applied and DXC-verified the standalone `shaders/` fixes summarized in §3.1.)
 - **Companion report**: See [CI_PENDING_PIPELINE_AUDIT_20261219.md](CI_PENDING_PIPELINE_AUDIT_20261219.md) for the Wave 3 read-only engine/pipeline/source/sink/remote-play audit (`18 P0 / 31 P1 / 14 P2`).

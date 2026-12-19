@@ -294,7 +294,7 @@ bool hdrCapture422(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& ring,const
         using Frame=std::unique_ptr<AVFrame,void(*)(AVFrame*)>;
         Frame frame(allocCaptureUploadFrame(ctx.device(),format,w,h),[](AVFrame* f){av_frame_free(&f);});
         if(!frame)return false;
-        selectCaptureUploadTarget(*frame);
+        if (!selectCaptureUploadTarget(*frame)) return false;
         std::vector<uint16_t> lumaWords(size_t(w)*h*(planar?1:2));
         std::vector<uint16_t> chromaWords(planar?size_t(w)*h:0);
         for(unsigned y=0;y<h;++y)for(unsigned pair=0;pair<w/2;++pair){

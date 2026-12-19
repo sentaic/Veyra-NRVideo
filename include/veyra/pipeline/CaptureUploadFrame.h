@@ -78,6 +78,10 @@ struct CaptureUploadFrame {
     // Last GPU list that reads the upload buffer (set by the graph).
     void gpuRead(ID3D12Fence* object, uint64_t value) { std::lock_guard lock(mutex_); fence_ = object; fenceValue_ = value; }
     bool gpuBusy() { std::lock_guard lock(mutex_); return fence_ && fence_->GetCompletedValue() < fenceValue_; }
+    bool ensureCpuPlanes() {
+        if (!cpu) cpu = static_cast<uint8_t*>(av_mallocz(size_t(bytes)));
+        return cpu != nullptr;
+    }
 
     ~CaptureUploadFrame() { if (resource && mapped) resource->Unmap(0, nullptr); av_free(cpu); }
 
@@ -153,30 +157,31 @@ inline AVFrame* allocCaptureUploadFrame(ID3D12Device* device, AVPixelFormat form
 }
 
 // Capture callback, before it writes a frame: point the planes at the upload
-// buffer, or at the CPU planes while the GPU still reads the buffer.
-inline void selectCaptureUploadTarget(AVFrame& frame) {
+// buffer, or at the CPU planes while the GPU still reads the buffer. On
+// failure leave the previous picture intact. The caller must drop this sample.
+[[nodiscard]] inline bool selectCaptureUploadTarget(AVFrame& frame) {
     auto* info = captureUploadFrame(&frame);
-    if (!info) return;
-    uint8_t* base = info->mapped;
-    info->direct = true; info->proxyValid = false; info->pictureValid = false;
-    if (info->gpuBusy()) {
-        if (!info->cpu) { info->cpu = static_cast<uint8_t*>(av_malloc(size_t(info->bytes))); if (info->cpu) std::memset(info->cpu, 0, size_t(info->bytes)); }
-        if (info->cpu) { base = info->cpu; info->direct = false; ++info->fallbacks; }
-    }
+    if (!info) return true;
+    const bool busy = info->gpuBusy();
+    if (busy && !info->ensureCpuPlanes()) return false;
+    uint8_t* base = busy ? info->cpu : info->mapped;
+    if (busy) ++info->fallbacks;
+    info->direct = !busy; info->proxyValid = false; info->pictureValid = false;
     frame.data[0] = base;
     if (info->planes == 2) frame.data[1] = base + info->chromaOffset;
+    return true;
 }
 
 // A writer that cannot supply the analysis pixels (generic swscale output)
 // keeps the frame on its CPU planes; the graph then copies it as before.
-inline void useCaptureUploadCpuPlanes(AVFrame& frame) {
+[[nodiscard]] inline bool useCaptureUploadCpuPlanes(AVFrame& frame) {
     auto* info = captureUploadFrame(&frame);
-    if (!info) return;
-    if (!info->cpu) { info->cpu = static_cast<uint8_t*>(av_malloc(size_t(info->bytes))); if (info->cpu) std::memset(info->cpu, 0, size_t(info->bytes)); }
-    if (!info->cpu) return;
+    if (!info) return true;
+    if (!info->ensureCpuPlanes()) return false;
     info->direct = false; info->proxyValid = false; info->pictureValid = false; info->contentPictureId = 0;
     frame.data[0] = info->cpu;
     if (info->planes == 2) frame.data[1] = info->cpu + info->chromaOffset;
+    return true;
 }
 
 // Capture callback, after the copy: the pixels the graph analyses, read from

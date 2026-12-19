@@ -642,8 +642,9 @@ static bool copyCapturePixels(const CaptureMediaLayout& layout,const uint8_t* da
 // is interleaved into the frame's NV12 layout here instead of in the graph.
 // commit: the caller copies a new picture into `pictures` after publishing the
 // frame (commitCaptureSample); without it the copy happens here.
-static bool writeCaptureFrame(const CaptureMediaLayout& layout,const uint8_t* data,size_t bytes,AVFrame& frame,bool flipRows,pipeline::PictureReference* pictures,bool* commit=nullptr,bool* skipCopyIfRepeat=nullptr,uint64_t expectedRepeatId=0){
-    pipeline::selectCaptureUploadTarget(frame);
+enum class FrameWrite { Ready, Busy, Invalid };
+static FrameWrite writeCaptureFrame(const CaptureMediaLayout& layout,const uint8_t* data,size_t bytes,AVFrame& frame,bool flipRows,pipeline::PictureReference* pictures,bool* commit=nullptr,bool* skipCopyIfRepeat=nullptr,uint64_t expectedRepeatId=0){
+    if(!pipeline::selectCaptureUploadTarget(frame))return FrameWrite::Busy;
     // Compare on the CPU-cached driver sample BEFORE touching write-combined
     // upload memory. When the caller only wants to retain an already-unread
     // first copy of the same picture, skip the 12-25 MB upload copy completely.
@@ -654,11 +655,11 @@ static bool writeCaptureFrame(const CaptureMediaLayout& layout,const uint8_t* da
             const auto* info=pipeline::captureUploadFrame(&frame);
             if(info&&info->pictureValid&&info->pictureRepeat&&info->pictureId==expectedRepeatId){
                 *skipCopyIfRepeat=true;
-                return true;
+                return FrameWrite::Ready;
             }
         }
     }
-    return copyCapturePixels(layout,data,bytes,frame,flipRows);
+    return copyCapturePixels(layout,data,bytes,frame,flipRows)?FrameWrite::Ready:FrameWrite::Invalid;
 }
 struct CaptureCardSource::Impl:ISampleGrabberCB {
     using Clock=std::chrono::steady_clock;
@@ -863,7 +864,7 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
         // A new picture's reference copy runs when this call returns, after the publish below.
         struct CommitAfterPublish{Impl& p;const uint8_t* data;bool& owed;~CommitAfterPublish(){if(owed)commitCaptureSample(p.layout,data,p.pictureReference);}} commitLater{*this,data,commitPicture};
         {std::lock_guard lock(mutex);if(stagingFrame&&!stagingBusy){stagingBusy=true;staged=stagingFrame;}}
-        if(staged)written=writeCaptureFrame(layout,data,bytes,*staged,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr,&commitPicture);
+        if(staged)written=writeCaptureFrame(layout,data,bytes,*staged,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr,&commitPicture)==FrameWrite::Ready;
         {
             std::lock_guard lock(mutex);
             if(staged)stagingBusy=false;
@@ -942,7 +943,13 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
                 target=compressedFree.back();compressedFree.pop_back();
             }
             // Upload-backed target: written once, straight into GPU upload memory.
-            pipeline::selectCaptureUploadTarget(*target);
+            if(!pipeline::selectCaptureUploadTarget(*target)){
+                std::lock_guard lock(mutex);
+                if(sample.payload.capacity())returnPayload(std::move(sample.payload));
+                compressedFree.push_back(target);
+                ++decodeStats.errors;++dropped;
+                continue;
+            }
             if(auto* upload=pipeline::captureUploadFrame(target))upload->contentPictureId=0;
             AVFrame* decodedFrame=nullptr;bool hardware=false;
             const bool produced=decoder.decode(sample.payload.data(),sample.payload.size(),int64_t(sample.time*1e7),target,&decodedFrame,hardware)&&!hardware;
@@ -985,14 +992,19 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
             }
             AVFrame* decodedFrame=nullptr;bool hardware=false;
             if(sample.reset){compressedDecoder.recoverAtKeyframe();metadata.clear();recoveryBoundary=true;}
+            // Only MJPEG uses upload targets. Do not queue a timestamp for an
+            // input we cannot decode or keep draining a worker without storage.
+            if(!pipeline::selectCaptureUploadTarget(*target)){
+                std::lock_guard lock(mutex);
+                if(sample.payload.capacity())returnPayload(std::move(sample.payload));
+                workerFrame=target;draining=false;
+                ++decodeStats.errors;++dropped;
+                continue;
+            }
             CompressedSample stamp;
             stamp.time=sample.time;stamp.arrival=sample.arrival;stamp.start=sample.start;stamp.end=sample.end;
             stamp.completeTime=sample.completeTime;stamp.bad=sample.bad;stamp.order=sample.order;
             if(!draining){metadata.push_back(stamp);if(metadata.size()>64)metadata.pop_front();}
-            // Upload-backed target (single-thread MJPEG): choose upload memory or CPU fallback
-            // before decoding so the decoder never overwrites a GPU-busy buffer or leaves
-            // direct=false with data[] pointing at write-combined upload memory.
-            pipeline::selectCaptureUploadTarget(*target);
             if(auto* upload=pipeline::captureUploadFrame(target))upload->contentPictureId=0;
             const bool produced=compressedDecoder.decode(draining?nullptr:sample.payload.data(),draining?0:sample.payload.size(),
                 int64_t(sample.time*1e7),target,&decodedFrame,hardware);
@@ -1067,7 +1079,8 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
             (compressedPath?sample->GetActualDataLength()>0:sample->GetActualDataLength()>=LONG(layout.sampleBytes));
         bool enqueued=false,publishedNewPending=false;uint64_t timingSequence=0,repeatCount=0;int64_t copied100ns=0;double lockWaitMs=0,arrivalDeltaMs=0,ptsDeltaMs=0;
         // Native path: claim the staging frame, copy outside the lock.
-        AVFrame* staged=nullptr;bool stagedOk=false,probeNow=false,commitPicture=false,skippedRepeatCopy=false;CaptureSignalSample signalSample;
+        AVFrame* staged=nullptr;FrameWrite stagedResult=FrameWrite::Invalid;
+        bool probeNow=false,commitPicture=false,skippedRepeatCopy=false;CaptureSignalSample signalSample;
         bool canSkipRepeatCopy=false;uint64_t unreadPictureId=0;
         // A new picture's reference copy runs when this call returns (every path), after the publish below.
         struct CommitAfterPublish{Impl& p;const uint8_t* data;bool& owed;~CommitAfterPublish(){if(owed)commitCaptureSample(p.layout,data,p.pictureReference);}} commitLater{*this,data,commitPicture};
@@ -1080,7 +1093,7 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
                 }
                 if(signalProbeEnabled&&arrival>=nextSignalProbe){nextSignalProbe=arrival+std::chrono::seconds(1);probeNow=true;}}
             if(probeNow)signalSample=sampleCaptureSignal(layout,data,size_t(sample->GetActualDataLength()));
-            if(staged)stagedOk=writeCaptureFrame(layout,data,size_t(sample->GetActualDataLength()),*staged,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr,&commitPicture,canSkipRepeatCopy?&skippedRepeatCopy:nullptr,unreadPictureId);
+            if(staged)stagedResult=writeCaptureFrame(layout,data,size_t(sample->GetActualDataLength()),*staged,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr,&commitPicture,canSkipRepeatCopy?&skippedRepeatCopy:nullptr,unreadPictureId);
         }else if(valid&&compressedPath){
             // Copy compressed payload outside the mailbox lock so 2-3 MB 4K MJPEG
             // copies never stall the decode worker or readWithWait().
@@ -1156,7 +1169,8 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
                     bool retain=false;
                     if(staged){
                         stagingBusy=false;
-                        if(!stagedOk){callbackError=true;wake.notify_one();return S_OK;}
+                        if(stagedResult==FrameWrite::Busy){++dropped;return S_OK;}
+                        if(stagedResult==FrameWrite::Invalid){callbackError=true;wake.notify_one();return S_OK;}
                         // A repeat of the unread first copy would delay the
                         // same picture by a full slot. Keep it for one callback;
                         // on a longer backlog the mailbox still takes the latest.
@@ -1170,14 +1184,17 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
                         if(!retain&&skippedRepeatCopy){
                             // Pending state changed while unlocked; finish copying pixels while
                             // preserving the valid picture comparison metadata on staged.
-                            stagedOk=copyCapturePixels(layout,data,size_t(sample->GetActualDataLength()),*staged,verticalFlip.load());
-                            if(!stagedOk){callbackError=true;wake.notify_one();return S_OK;}
+                            if(!copyCapturePixels(layout,data,size_t(sample->GetActualDataLength()),*staged,verticalFlip.load())){
+                                callbackError=true;wake.notify_one();return S_OK;
+                            }
                         }
                         if(!retain)std::swap(stagingFrame,pendingFrame);
                     }else{
                         // Staging frame unavailable (should not happen once
                         // configured); keep the locked copy as a safe fallback.
-                        if(!writeCaptureFrame(layout,data,size_t(sample->GetActualDataLength()),*pendingFrame,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr)){callbackError=true;wake.notify_one();return S_OK;}
+                        const auto result=writeCaptureFrame(layout,data,size_t(sample->GetActualDataLength()),*pendingFrame,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr);
+                        if(result==FrameWrite::Busy){++dropped;return S_OK;}
+                        if(result==FrameWrite::Invalid){callbackError=true;wake.notify_one();return S_OK;}
                     }
                     if(pending&&!retain)++dropped;
                     if(retain){

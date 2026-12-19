@@ -6,6 +6,7 @@
 #include <wintrust.h>
 #include <wincrypt.h>
 
+#include <algorithm>
 #include <array>
 #include <format>
 #include <vector>
@@ -87,14 +88,22 @@ bool computeSha256(const std::wstring& path, std::string& hexOut, uint64_t& size
     }
     sizeOut = static_cast<uint64_t>(size.QuadPart);
 
+    struct Cleanup {
+        BCRYPT_ALG_HANDLE alg = nullptr;
+        BCRYPT_HASH_HANDLE h = nullptr;
+        HANDLE f = INVALID_HANDLE_VALUE;
+        ~Cleanup() {
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            if (h != nullptr) BCryptDestroyHash(h);
+            if (alg != nullptr) BCryptCloseAlgorithmProvider(alg, 0);
+        }
+    } cleanup{algorithm, hash, file};
+
     std::vector<unsigned char> buffer(kHashChunkBytes);
     for (;;) {
         DWORD readBytes = 0;
         if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &readBytes, nullptr)) {
             const DWORD lastError = GetLastError();
-            CloseHandle(file);
-            BCryptDestroyHash(hash);
-            BCryptCloseAlgorithmProvider(algorithm, 0);
             log::error("base", std::format("sha256: ReadFile failed lastError={}", lastError));
             return false;
         }
@@ -103,19 +112,13 @@ bool computeSha256(const std::wstring& path, std::string& hexOut, uint64_t& size
         }
         status = BCryptHashData(hash, buffer.data(), readBytes, 0);
         if (!BCRYPT_SUCCESS(status)) {
-            CloseHandle(file);
-            BCryptDestroyHash(hash);
-            BCryptCloseAlgorithmProvider(algorithm, 0);
             log::error("base", std::format("sha256: BCryptHashData failed ntstatus=0x{:X}", static_cast<uint32_t>(status)));
             return false;
         }
     }
-    CloseHandle(file);
 
     std::array<unsigned char, 32> digest{};
     status = BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
-    BCryptDestroyHash(hash);
-    BCryptCloseAlgorithmProvider(algorithm, 0);
     if (!BCRYPT_SUCCESS(status)) {
         log::error("base", std::format("sha256: BCryptFinishHash failed ntstatus=0x{:X}", static_cast<uint32_t>(status)));
         return false;
@@ -271,6 +274,9 @@ bool computeFileIdentity(const std::wstring& path, FileIdentity& out, IdentityEr
 
 std::string sha256Hex(const uint8_t* data, size_t size)
 {
+    if (size > 0 && data == nullptr) {
+        return {};
+    }
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     NTSTATUS status = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
     if (!BCRYPT_SUCCESS(status)) {
@@ -282,8 +288,19 @@ std::string sha256Hex(const uint8_t* data, size_t size)
         BCryptCloseAlgorithmProvider(algorithm, 0);
         return {};
     }
+    constexpr size_t kMaxChunk = 0x40000000u; // 1 GiB per BCryptHashData call (ULONG-safe)
+    bool ok = true;
+    size_t offset = 0;
+    while (offset < size) {
+        const auto chunk = static_cast<ULONG>(std::min(size - offset, kMaxChunk));
+        if (!BCRYPT_SUCCESS(BCryptHashData(hash, const_cast<unsigned char*>(data + offset), chunk, 0))) {
+            ok = false;
+            break;
+        }
+        offset += chunk;
+    }
     std::string hex;
-    if (BCRYPT_SUCCESS(BCryptHashData(hash, const_cast<unsigned char*>(data), static_cast<ULONG>(size), 0))) {
+    if (ok) {
         std::array<unsigned char, 32> digest{};
         if (BCRYPT_SUCCESS(BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0))) {
             hex = bytesToHexUpper(digest);

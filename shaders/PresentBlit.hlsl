@@ -152,7 +152,7 @@ float HdrCurveLuminance(float nits, float4 c0, float4 c1)
     }
     if (c0.z > 0.0 && abs(c0.z - 203.0) > 0.5) {
         const float peak = ceiling > 0.0 ? ceiling : 1000.0;
-        if (peak > c0.z + 1.0) {
+        if (peak > c0.z + 1.0 && peak > 204.0) {
             const float g = log(c0.z / peak) / log(203.0 / peak);
             nits = peak * pow(max(nits / peak, 0.0), g);
         }

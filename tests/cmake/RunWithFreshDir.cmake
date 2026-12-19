@@ -1,0 +1,8 @@
+if(NOT DEFINED EXE OR NOT DEFINED DIR)
+  message(FATAL_ERROR "RunWithFreshDir.cmake requires -DEXE=... and -DDIR=...")
+endif()
+file(REMOVE_RECURSE "${DIR}")
+execute_process(COMMAND "${EXE}" "${DIR}" RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "${EXE} exited with status ${rc}")
+endif()

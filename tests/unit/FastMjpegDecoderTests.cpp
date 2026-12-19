@@ -454,6 +454,202 @@ bool testMalformedInputs()
     oddT.width = 16; oddT.height = 17;
     if (dec.decodeToNv12(oddJpg, sizeof(oddJpg), oddT)) { std::cerr << "Expected false on odd height\n"; return false; }
 
+    // Target geometry & stride validation (including huge width that would wrap signed int).
+    {
+        FastMjpegTarget badT = t;
+        badT.width = 0xFFFFFFFFu; badT.height = 16; badT.yStride = 0; badT.uvStride = 0;
+        if (dec.decodeToNv12(oddJpg, sizeof(oddJpg), badT)) { std::cerr << "Expected false on wrapped width\n"; return false; }
+        badT = t; badT.yStride = -64;
+        if (dec.decodeToNv12(oddJpg, sizeof(oddJpg), badT)) { std::cerr << "Expected false on negative yStride\n"; return false; }
+        badT = t; badT.uvStride = 32;
+        if (dec.decodeToNv12(oddJpg, sizeof(oddJpg), badT)) { std::cerr << "Expected false on short uvStride\n"; return false; }
+        badT = t; badT.yPlane = nullptr;
+        if (dec.decodeToNv12(oddJpg, sizeof(oddJpg), badT)) { std::cerr << "Expected false on null yPlane\n"; return false; }
+        badT = t; badT.uvPlane = nullptr;
+        if (dec.decodeToNv12(oddJpg, sizeof(oddJpg), badT)) { std::cerr << "Expected false on null uvPlane\n"; return false; }
+        badT = t; badT.width = 0; badT.height = 0;
+        if (dec.decodeToNv12(oddJpg, sizeof(oddJpg), badT)) { std::cerr << "Expected false on 0x0 target\n"; return false; }
+        if (dec.decodeToNv12(oddJpg, 0, t)) { std::cerr << "Expected false on 0-byte payload\n"; return false; }
+    }
+
+    // Worker count clamping & immediate destruction without decoding.
+    {
+        FastMjpegDecoder autoDec(0);
+        if (autoDec.maxWorkers() < 1u || autoDec.maxWorkers() > 8u) {
+            std::cerr << "Unexpected auto maxWorkers=" << autoDec.maxWorkers() << "\n"; return false;
+        }
+        FastMjpegDecoder bigDec(99);
+        if (bigDec.maxWorkers() != 16u) {
+            std::cerr << "Expected maxWorkers clamped to 16, got " << bigDec.maxWorkers() << "\n"; return false;
+        }
+    }
+
+    // Helper: tiny valid 16x16 4:2:2 baseline frame we can mutate per marker.
+    const SynthFrame base = makeSyntheticJpeg({64, 64, 422, 1, true, true, 2, false});
+    const auto findMarker = [](const std::vector<uint8_t>& buf, uint8_t marker) -> size_t {
+        size_t p = 2;
+        while (p + 2 <= buf.size()) {
+            if (buf[p] != 0xFF) return std::string::npos;
+            while (p < buf.size() && buf[p] == 0xFF) ++p;
+            if (p >= buf.size()) return std::string::npos;
+            const uint8_t m = buf[p++];
+            if (m == marker) return p;
+            if (m == 0xD9) return std::string::npos;
+            if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) continue;
+            if (p + 2 > buf.size()) return std::string::npos;
+            const size_t len = (size_t(buf[p]) << 8) | buf[p + 1];
+            if (len < 2 || p + len > buf.size()) return std::string::npos;
+            p += len;
+        }
+        return std::string::npos;
+    };
+
+    // Duplicate SOI and stuffed 0xFF 0x00 inside header must be rejected.
+    {
+        std::vector<uint8_t> dupSoi = base.jpeg;
+        dupSoi.insert(dupSoi.begin() + 2, { 0xFF, 0xD8, 0x00, 0x02 });
+        if (dec.decodeToNv12(dupSoi.data(), dupSoi.size(), t)) { std::cerr << "Expected false on duplicate SOI\n"; return false; }
+
+        std::vector<uint8_t> stuffedHdr = base.jpeg;
+        stuffedHdr.insert(stuffedHdr.begin() + 2, { 0xFF, 0x00, 0x00, 0x02 });
+        if (dec.decodeToNv12(stuffedHdr.data(), stuffedHdr.size(), t)) { std::cerr << "Expected false on FF 00 in header\n"; return false; }
+    }
+
+    // Zero quantization entry and 16-bit DQT must be rejected.
+    {
+        std::vector<uint8_t> zeroQ = base.jpeg;
+        const size_t dqt = findMarker(zeroQ, 0xDB);
+        if (dqt != std::string::npos) {
+            zeroQ[dqt + 3] = 0; // first quant entry
+            if (dec.decodeToNv12(zeroQ.data(), zeroQ.size(), t)) { std::cerr << "Expected false on zero DQT entry\n"; return false; }
+        }
+        std::vector<uint8_t> q16 = base.jpeg;
+        if (dqt != std::string::npos) {
+            q16[dqt + 2] = 0x10; // pq=1
+            if (dec.decodeToNv12(q16.data(), q16.size(), t)) { std::cerr << "Expected false on 16-bit DQT\n"; return false; }
+        }
+    }
+
+    // Corrupt DHT (over-subscribed Huffman tree) must be rejected.
+    {
+        std::vector<uint8_t> badDht = base.jpeg;
+        const size_t dht = findMarker(badDht, 0xC4);
+        if (dht != std::string::npos) {
+            badDht[dht + 3] = 3; // 3 codes of length 1 (max 2)
+            if (dec.decodeToNv12(badDht.data(), badDht.size(), t)) { std::cerr << "Expected false on oversubscribed DHT\n"; return false; }
+        }
+    }
+
+    // Duplicate component IDs in SOF0 (even when SOS matches), 4:0:0, 4:4:0, out-of-range SOS ID, corrupt DRI/SOS.
+    {
+        std::vector<uint8_t> dupId = base.jpeg;
+        const size_t sof = findMarker(dupId, 0xC0);
+        const size_t sos = findMarker(dupId, 0xDA);
+        if (sof != std::string::npos && sos != std::string::npos) {
+            dupId[sof + 11] = 1; // comp[1].id = 1 (same as comp[0])
+            dupId[sos + 5] = 1;  // match in SOS
+            if (dec.decodeToNv12(dupId.data(), dupId.size(), t)) { std::cerr << "Expected false on duplicate component ID\n"; return false; }
+
+            std::vector<uint8_t> badSub = base.jpeg;
+            badSub[sof + 9] = 0x12; // 4:4:0 unsupported
+            if (dec.decodeToNv12(badSub.data(), badSub.size(), t)) { std::cerr << "Expected false on 4:4:0 subsampling\n"; return false; }
+
+            std::vector<uint8_t> badPrec = base.jpeg;
+            badPrec[sof + 2] = 12; // 12-bit precision
+            if (dec.decodeToNv12(badPrec.data(), badPrec.size(), t)) { std::cerr << "Expected false on 12-bit SOF0\n"; return false; }
+
+            std::vector<uint8_t> badCs = base.jpeg;
+            badCs[sos + 7] = 99; // unknown component ID
+            if (dec.decodeToNv12(badCs.data(), badCs.size(), t)) { std::cerr << "Expected false on out-of-range SOS component ID\n"; return false; }
+
+            std::vector<uint8_t> badSs = base.jpeg;
+            badSs[sos + 9] = 1; // Ss != 0
+            if (dec.decodeToNv12(badSs.data(), badSs.size(), t)) { std::cerr << "Expected false on nonzero SOS Ss\n"; return false; }
+        }
+        const uint8_t gray400[] = {
+            0xFF, 0xD8,
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xD9
+        };
+        if (dec.decodeToNv12(gray400, sizeof(gray400), t)) { std::cerr << "Expected false on 4:0:0 grayscale\n"; return false; }
+
+        std::vector<uint8_t> badDri = base.jpeg;
+        const size_t dri = findMarker(badDri, 0xDD);
+        if (dri != std::string::npos) {
+            badDri[dri + 1] = 3; // invalid DRI segment length
+            if (dec.decodeToNv12(badDri.data(), badDri.size(), t)) { std::cerr << "Expected false on corrupt DRI length\n"; return false; }
+        }
+    }
+
+    // Wrong RST marker sequence and trailing RST marker after EOI/last interval (serial & parallel).
+    {
+        std::vector<uint8_t> badRst = base.jpeg;
+        for (size_t i = findMarker(badRst, 0xDA); i + 1 < badRst.size(); ++i) {
+            if (badRst[i] == 0xFF && badRst[i + 1] == 0xD0) { badRst[i + 1] = 0xD2; break; }
+        }
+        if (dec.decodeToNv12(badRst.data(), badRst.size(), t)) { std::cerr << "Expected false on out-of-order RST\n"; return false; }
+
+        std::vector<uint8_t> extraRst = base.jpeg;
+        extraRst.insert(extraRst.end() - 2, { 0xFF, 0xD0 });
+        if (dec.decodeToNv12(extraRst.data(), extraRst.size(), t)) { std::cerr << "Expected false on extra trailing RST\n"; return false; }
+    }
+
+    // Adversarial RST marker flood (200k markers vs 8 expected intervals) must fail fast with bounded memory.
+    {
+        const SynthFrame parBase = makeSyntheticJpeg({512, 256, 422, 128, true, true, 2, false});
+        std::vector<uint8_t> flood;
+        const size_t sos = findMarker(parBase.jpeg, 0xDA);
+        const size_t scanStart = sos + 12;
+        flood.assign(parBase.jpeg.begin(), parBase.jpeg.begin() + ptrdiff_t(scanStart));
+        flood.reserve(flood.size() + 400004);
+        for (unsigned i = 0; i < 200000u; ++i) {
+            flood.push_back(0xFF);
+            flood.push_back(uint8_t(0xD0u + (i & 7u)));
+        }
+        flood.push_back(0xFF); flood.push_back(0xD9);
+        std::vector<uint8_t> py(512u * 256u, 0), puv(512u * 128u, 0);
+        FastMjpegTarget pt{py.data(), 512, puv.data(), 512, 512, 256, nullptr, 0, 0};
+        if (dec.decodeToNv12(flood.data(), flood.size(), pt)) { std::cerr << "Expected false on RST flood\n"; return false; }
+    }
+
+    // Deterministic PRNG mutation/truncation/random-byte fuzz corpus (must never crash or hang).
+    {
+        uint32_t rng = 0x13579BDFu;
+        const auto nextRng = [&]() -> uint32_t {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            return rng;
+        };
+        const SynthFrame seeds[3] = {
+            base,
+            makeSyntheticJpeg({64, 64, 420, 0, true, true, 2, false}),
+            makeSyntheticJpeg({64, 64, 444, 4, false, true, 2, false}),
+        };
+        // Exhaustive header/prefix truncations on first 200 bytes.
+        for (size_t cut = 0; cut < std::min<size_t>(base.jpeg.size(), 200); ++cut) {
+            (void)dec.decodeToNv12(base.jpeg.data(), cut, t);
+        }
+        for (int iter = 0; iter < 200; ++iter) {
+            std::vector<uint8_t> buf;
+            if ((iter & 3) == 0) {
+                const size_t len = 2 + (nextRng() % 512);
+                buf.resize(len);
+                buf[0] = 0xFF; buf[1] = 0xD8;
+                for (size_t i = 2; i < len; ++i) buf[i] = uint8_t(nextRng());
+            } else {
+                buf = seeds[iter % 3].jpeg;
+                const unsigned flips = 1u + (nextRng() % 8u);
+                for (unsigned f = 0; f < flips; ++f) {
+                    const size_t idx = nextRng() % buf.size();
+                    buf[idx] ^= uint8_t(1u << (nextRng() & 7u));
+                }
+                if ((nextRng() & 3u) == 0u && buf.size() > 4) {
+                    buf.resize(nextRng() % buf.size());
+                }
+            }
+            (void)dec.decodeToNv12(buf.data(), buf.size(), t);
+        }
+    }
+
     return true;
 }
 

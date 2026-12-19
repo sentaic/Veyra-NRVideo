@@ -467,6 +467,29 @@ enable_testing()
 add_test(NAME veyra_fast_mjpeg_tests COMMAND veyra_fast_mjpeg_tests)
 add_test(NAME veyra_logger_tests COMMAND veyra_logger_tests "${CMAKE_CURRENT_BINARY_DIR}/tests/logger-results")
 add_test(NAME veyra_vrr_profile_tests COMMAND veyra_vrr_profile_tests)
+add_test(NAME veyra_edid_peak_tests COMMAND veyra_edid_peak_tests)
+add_test(NAME veyra_dovi_cm4_trim_tests COMMAND veyra_dovi_cm4_trim_tests)
+add_test(NAME veyra_dovi_enhanced_curve_tests COMMAND veyra_dovi_enhanced_curve_tests)
+add_test(NAME veyra_instance_recovery_tests COMMAND veyra_instance_recovery_tests)
+add_test(NAME veyra_screen_text_tests COMMAND veyra_screen_text_tests)
+add_test(NAME veyra_caption_presenter_tests COMMAND veyra_caption_presenter_tests)
+add_test(NAME veyra_export_timeline_tests COMMAND veyra_export_timeline_tests)
+add_test(NAME veyra_frame_analysis_tests
+  COMMAND "${CMAKE_COMMAND}"
+    "-DEXE=$<TARGET_FILE:veyra_frame_analysis_tests>"
+    "-DDIR=${CMAKE_CURRENT_BINARY_DIR}/tests/frame-analysis-results"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/RunWithFreshDir.cmake")
+add_test(NAME veyra_private_frame_trace_tests
+  COMMAND "${CMAKE_COMMAND}"
+    "-DEXE=$<TARGET_FILE:veyra_private_frame_trace_tests>"
+    "-DDIR=${CMAKE_CURRENT_BINARY_DIR}/tests/private-frame-trace-results"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/RunWithFreshDir.cmake")
+
+add_executable(veyra_ac3_carrier_tests tests/unit/Ac3CarrierIntegrityTests.cpp)
+veyra_apply_warnings(veyra_ac3_carrier_tests)
+target_compile_features(veyra_ac3_carrier_tests PRIVATE cxx_std_20)
+target_compile_options(veyra_ac3_carrier_tests PRIVATE /utf-8)
+add_test(NAME veyra_ac3_carrier_tests COMMAND veyra_ac3_carrier_tests)
 
 add_subdirectory(tests/hdmi-bitstream)
 add_subdirectory(tests/screenshot-alpha)
@@ -561,6 +584,7 @@ target_compile_features(veyra_parity_tests PRIVATE cxx_std_20)
 target_compile_definitions(veyra_parity_tests PRIVATE
   UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(veyra_parity_tests PRIVATE veyra_parity)
+add_test(NAME veyra_parity_tests COMMAND veyra_parity_tests)
 
 add_executable(veyra_unified_tests
   tests/unit/UnifiedContractTests.cpp
@@ -741,6 +765,7 @@ add_executable(veyra_audio_gain_tests tests/unit/AudioGainTests.cpp)
 target_compile_features(veyra_audio_gain_tests PRIVATE cxx_std_20)
 target_include_directories(veyra_audio_gain_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 veyra_apply_warnings(veyra_audio_gain_tests)
+add_test(NAME veyra_audio_gain_tests COMMAND veyra_audio_gain_tests)
 
 add_executable(veyra_pipeline_tests
   tests/unit/PipelineContractTests.cpp
@@ -774,6 +799,7 @@ target_compile_features(veyra_scene_tests PRIVATE cxx_std_20)
 target_compile_definitions(veyra_scene_tests PRIVATE
   UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(veyra_scene_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME veyra_scene_tests COMMAND veyra_scene_tests)
 
 # Standalone scene analyzer tool (phase5 gate expects veyra_scene_analyzer.exe).
 if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avformat.h")
@@ -871,6 +897,29 @@ target_include_directories(veyra_capture_auto_adapt_tests PRIVATE ${CMAKE_CURREN
 target_compile_definitions(veyra_capture_auto_adapt_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(veyra_capture_auto_adapt_tests PRIVATE ole32 strmiids)
 add_test(NAME veyra_capture_auto_adapt_tests COMMAND veyra_capture_auto_adapt_tests)
+
+# Aggregate target covering every SDK/Qt/FFmpeg-free CPU CTest executable.
+add_custom_target(veyra_standalone_cpu_tests DEPENDS
+  veyra_fast_mjpeg_tests
+  veyra_logger_tests
+  veyra_vrr_profile_tests
+  veyra_live_timing_tests
+  veyra_capture_auto_adapt_tests
+  veyra_hdmi_bitstream_tests
+  veyra_ac3_carrier_tests
+  veyra_edid_peak_tests
+  veyra_dovi_cm4_trim_tests
+  veyra_dovi_enhanced_curve_tests
+  veyra_instance_recovery_tests
+  veyra_screen_text_tests
+  veyra_caption_presenter_tests
+  veyra_export_timeline_tests
+  veyra_frame_analysis_tests
+  veyra_private_frame_trace_tests
+  veyra_parity_tests
+  veyra_audio_gain_tests
+  veyra_scene_tests
+)
 
 # ---------------------------------------------------------------------------
 # veyra_media: FFmpeg demux/decode (Phase 3). Links only the Playbook 3.4

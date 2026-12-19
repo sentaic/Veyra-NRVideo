@@ -11,6 +11,7 @@
 // The other two displays on this machine (LG TV / HDMI-2) carry no such block,
 // which is what pins the contract: when nothing is declared the parser must
 // return 0 and let the caller apply its own fallback.
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -176,6 +177,42 @@ void testMalformed() {
         const auto r = parseEdidPeak(edid.data(), edid.size());
         check(r.hasHdrBlock, "HDR block still identified when SMD is 0");
         checkEq(r.peakNits, 0, "no DCL field when SMD bit0 is clear");
+    }
+
+    // CTA-861 dtdOffset == 0 means no data blocks (skip, do not scan to base+127).
+    {
+        auto edid = fromHex(kXgimiEdid);
+        edid[128 + 2] = 0;
+        const auto r = parseEdidPeak(edid.data(), edid.size());
+        check(!r.hasHdrBlock && r.peakNits == 0, "CTA dtdOffset=0 skips data block collection");
+    }
+
+    // CTA-861 dtdOffset in 1..3 or > 127 is invalid and must not read past block/buffer.
+    for (uint8_t badOff : { uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(128), uint8_t(255) }) {
+        auto edid = fromHex(kXgimiEdid);
+        edid[128 + 2] = badOff;
+        // Put an HDR Static Metadata header right at the end of the 128-byte extension block.
+        edid[128 + 125] = uint8_t((7 << 5) | 6);
+        edid[128 + 126] = 0x06;
+        edid[128 + 127] = 0x07;
+        const auto r = parseEdidPeak(edid.data(), edid.size());
+        check(!r.hasHdrBlock && r.peakNits == 0, "invalid CTA dtdOffset (<4 or >127) skipped safely");
+    }
+
+    // CTA-861 data block whose declared length extends past dtdOffset must stop without OOB read.
+    {
+        auto edid = fromHex(kXgimiEdid);
+        edid[128 + 2] = 127; // valid max dtdOffset (data blocks in [4, 127))
+        // Jump from offset 4 to 125 using four 30-byte padding/vendor blocks (4 + 3*31 = 97, + 28 = 125).
+        std::fill(edid.begin() + 132, edid.end(), uint8_t(0));
+        edid[128 + 4] = uint8_t((1 << 5) | 30);
+        edid[128 + 35] = uint8_t((1 << 5) | 30);
+        edid[128 + 66] = uint8_t((1 << 5) | 30);
+        edid[128 + 97] = uint8_t((1 << 5) | 27);
+        edid[128 + 125] = uint8_t((7 << 5) | 6); // header at 125, needs 126..131 (> 127!)
+        edid[128 + 126] = 0x06;
+        const auto r = parseEdidPeak(edid.data(), edid.size());
+        check(!r.hasHdrBlock && r.peakNits == 0, "CTA block overrun past dtdOffset rejected without OOB read");
     }
 }
 

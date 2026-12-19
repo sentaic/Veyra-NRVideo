@@ -29,7 +29,8 @@ for name in ["LICENSE"] + [f"icons/{n}.svg" for n in sorted(set(ICONS.values()))
     file = DEST / name.rsplit("/", 1)[-1]
     if not file.exists():
         print(f"Fetching {name}", flush=True)
-        file.write_bytes(urllib.request.urlopen(f"https://raw.githubusercontent.com/lucide-icons/lucide/{REVISION}/{name}").read())
+        with urllib.request.urlopen(f"https://raw.githubusercontent.com/lucide-icons/lucide/{REVISION}/{name}", timeout=30) as resp:
+            file.write_bytes(resp.read())
     manifest["sha256"][file.name] = hashlib.sha256(file.read_bytes()).hexdigest()
 
 def paths(element):

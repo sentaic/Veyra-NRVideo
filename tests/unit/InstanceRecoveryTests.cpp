@@ -99,6 +99,20 @@ int wmain(int argc, wchar_t** argv) {
         std::puts("PASS pure-C++ profileKey matches BCrypt SHA-256 across paths");
     }
 
+    // sha256Hex edge cases: null pointer with nonzero size fails cleanly; empty matches FIPS vector.
+    {
+        if (!veyra::sha256Hex(nullptr, 16).empty()) {
+            std::puts("FAIL sha256Hex accepted nullptr with nonzero size");
+            return 1;
+        }
+        const auto emptyHash = veyra::sha256Hex(nullptr, 0);
+        if (emptyHash != "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855") {
+            std::puts("FAIL sha256Hex empty vector mismatch");
+            return 1;
+        }
+        std::puts("PASS sha256Hex handles null+nonzero and empty input");
+    }
+
     // Stalled-owner stamp check and cleanup (no OpenProcess/Toolhelp32 needed in launcher).
     {
         wchar_t tempBuf[MAX_PATH]{};

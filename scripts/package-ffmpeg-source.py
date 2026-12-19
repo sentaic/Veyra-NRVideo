@@ -7,6 +7,22 @@ import os
 from pathlib import Path
 import zipfile
 
+
+def sha256_file(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def safe_port_file(base, rel_name):
+    rel = Path(rel_name)
+    if rel.anchor or '..' in rel.parts:
+        raise SystemExit(f'Unsafe SPDX port path: {rel_name}')
+    base_resolved = base.resolve()
+    target = (base_resolved / rel).resolve()
+    if target == base_resolved or not target.is_relative_to(base_resolved):
+        raise SystemExit(f'Unsafe SPDX port path: {rel_name}')
+    return target
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--prefix', type=Path, required=True)
 parser.add_argument('--vcpkg', type=Path, required=True)
@@ -24,9 +40,9 @@ port = args.vcpkg / 'ports/ffmpeg'
 for item in spdx['files']:
     if not item['SPDXID'].startswith('SPDXRef-port-file-'):
         continue
-    path = port / item['fileName']
+    path = safe_port_file(port, item['fileName'])
     expected = next(c['checksumValue'] for c in item['checksums'] if c['algorithm'] == 'SHA256')
-    if hashlib.sha256(path.read_bytes()).hexdigest() != expected.lower():
+    if sha256_file(path) != expected.lower():
         raise SystemExit(f'Port provenance mismatch: {path.name}')
 records = []
 local_build_path = args.prefix / 'share/ffmpeg/veyra-local-build.json'
@@ -40,11 +56,11 @@ if local_build:
     for item in local_build['files']:
         if Path(item['name']).name != item['name']:
             raise SystemExit('Invalid FFmpeg build manifest path')
-        if hashlib.sha256((args.prefix / 'bin' / item['name']).read_bytes()).hexdigest() != item['sha256'].lower():
+        if sha256_file(args.prefix / 'bin' / item['name']) != item['sha256'].lower():
             raise SystemExit('FFmpeg binary does not match the local build record')
-    if hashlib.sha256((args.source / 'libavcodec/h264dec.h').read_bytes()).hexdigest() != local_build['h264HeaderSha256'].lower():
+    if sha256_file(args.source / 'libavcodec/h264dec.h') != local_build['h264HeaderSha256'].lower():
         raise SystemExit('Select the matching Veyra-patched FFmpeg source tree')
-    if hashlib.sha256((patches / 'ps5-h264-slices.patch').read_bytes()).hexdigest() != local_build['patchSha256'].lower():
+    if sha256_file(patches / 'ps5-h264-slices.patch') != local_build['patchSha256'].lower():
         raise SystemExit('FFmpeg patch identity mismatch')
     for item in local_build.get('additionalPatches', []):
         name = Path(item['name'])
@@ -54,7 +70,7 @@ if local_build:
         patch = (patches / name).read_text(encoding='utf-8').encode('utf-8')
         if hashlib.sha256(patch).hexdigest() != item['sha256'].lower():
             raise SystemExit(f'FFmpeg patch identity mismatch: {name}')
-        if hashlib.sha256((args.source / source).read_bytes()).hexdigest() != item['sourceSha256'].lower():
+        if sha256_file(args.source / source) != item['sourceSha256'].lower():
             raise SystemExit(f'FFmpeg patched source mismatch: {source}')
 with os.add_dll_directory(str((args.prefix / 'bin').resolve())):
     lib = ctypes.CDLL(str((args.prefix / 'bin/avcodec-63.dll').resolve()))
@@ -80,7 +96,7 @@ if '--enable-libdav1d' in configuration:
     for item in dav1d_spdx['files']:
         if item['SPDXID'].startswith('SPDXRef-port-file-'):
             expected = next(c['checksumValue'] for c in item['checksums'] if c['algorithm'] == 'SHA256')
-            if hashlib.sha256((dav1d_port / item['fileName']).read_bytes()).hexdigest() != expected.lower():
+            if sha256_file(safe_port_file(dav1d_port, item['fileName'])) != expected.lower():
                 raise SystemExit('dav1d port provenance mismatch')
     extra_sources += [(args.dav1d_source, 'dav1d-source'), (dav1d_port, 'dav1d-vcpkg-port'),
                      (args.prefix / 'share/dav1d', 'dav1d-notices')]
@@ -94,7 +110,7 @@ with zipfile.ZipFile(args.output, 'x', compression=zipfile.ZIP_DEFLATED, compres
                     raise SystemExit(f'Unexpected source payload: {relative}')
                 name = f'{prefix}/{relative.as_posix()}'
                 archive.write(path, name)
-                records.append({'path': name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+                records.append({'path': name, 'sha256': sha256_file(path)})
     archive.write(spdx_path, 'FFMPEG-SPDX.json')
     if local_build:
         archive.write(local_build_path, 'FFMPEG-VEYRA-BUILD.json')
@@ -126,7 +142,7 @@ with zipfile.ZipFile(args.output, 'x', compression=zipfile.ZIP_DEFLATED, compres
         'Veyra links dynamically; compatible rebuilt libraries may replace the shipped DLLs.\n'
         f'Upstream: https://github.com/FFmpeg/FFmpeg/tree/{source_tag}\n'
         'Port: https://github.com/microsoft/vcpkg/tree/55cd8b8a4f19d8e6ba2ad114c8acacc4af5915a0/ports/ffmpeg\n')
-digest = hashlib.sha256(args.output.read_bytes()).hexdigest().upper()
+digest = sha256_file(args.output).upper()
 args.output.with_suffix(args.output.suffix + '.sha256').write_text(
     f'{digest}  {args.output.name}\n', encoding='ascii')
 print(json.dumps({'archive': str(args.output), 'sha256': digest, 'files': len(records),

@@ -29,3 +29,8 @@ CMakeUserPresets.json
 startup-music.mp3
 BGM.MP3
 __pycache__/
+*.pyc
+/.venv/
+.pytest_cache/
+/.vscode/
+/.env

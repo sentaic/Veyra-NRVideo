@@ -123,7 +123,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Never forward-splat outer 3px dark vignette/overscan rim pixels inward into the frame.
     if (onDarkRim(p)) return;
     const float2 fp = float2(p);
-    const int3 fc = flowCoord(fp);
 
     // (a) Exiting content: present only in frame A (extrapolated via smooth bilinear uPrev).
     if ((flags & 1u) != 0u) {

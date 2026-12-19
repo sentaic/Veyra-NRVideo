@@ -56,7 +56,11 @@ ThunkHook::Status ThunkHook::install(void* target, void* replacement, size_t pad
     }
     if (installed_) {
         status.installed = true;
-        status.originalTarget = trampoline_ != nullptr ? reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(reinterpret_cast<uint8_t*>(trampoline_) + 6)) : nullptr;
+        uintptr_t origAddr = 0;
+        if (trampoline_ != nullptr) {
+            memcpy(&origAddr, reinterpret_cast<const uint8_t*>(trampoline_) + 6, sizeof(origAddr));
+        }
+        status.originalTarget = reinterpret_cast<void*>(origAddr);
         status.trampoline = trampoline_;
         return status;
     }
@@ -75,7 +79,8 @@ ThunkHook::Status ThunkHook::install(void* target, void* replacement, size_t pad
         }
     }
 
-    const int32_t relative = *reinterpret_cast<int32_t*>(bytes + 1);
+    int32_t relative = 0;
+    memcpy(&relative, bytes + 1, sizeof(relative));
     auto* originalTarget = bytes + kJumpBytes + relative;
     status.originalTarget = originalTarget;
 
@@ -95,7 +100,8 @@ ThunkHook::Status ThunkHook::install(void* target, void* replacement, size_t pad
         at[3] = 0x00;
         at[4] = 0x00;
         at[5] = 0x00;
-        *reinterpret_cast<uint64_t*>(at + 6) = reinterpret_cast<uint64_t>(destination);
+        const uint64_t dest = reinterpret_cast<uint64_t>(destination);
+        memcpy(at + 6, &dest, sizeof(dest));
     };
     auto* trampoline = page;
     auto* entry = page + 64;
@@ -103,7 +109,7 @@ ThunkHook::Status ThunkHook::install(void* target, void* replacement, size_t pad
     writeAbsoluteJump(entry, replacement);
     FlushInstructionCache(GetCurrentProcess(), page, 0x1000);
 
-    const int64_t distance = reinterpret_cast<uint8_t*>(entry) - (bytes + kJumpBytes);
+    const int64_t distance = static_cast<int64_t>(reinterpret_cast<uintptr_t>(entry) - reinterpret_cast<uintptr_t>(bytes + kJumpBytes));
     if (distance > 0x7FFFFFFFll || distance < -0x80000000ll) {
         VirtualFree(page, 0, MEM_RELEASE);
         status.error = std::format("stub page {:#x} is out of relative jump range from {:#x}",
@@ -113,7 +119,8 @@ ThunkHook::Status ThunkHook::install(void* target, void* replacement, size_t pad
 
     uint8_t patch[kJumpBytes]{};
     patch[0] = 0xE9;
-    *reinterpret_cast<int32_t*>(patch + 1) = static_cast<int32_t>(distance);
+    const int32_t relPatch = static_cast<int32_t>(distance);
+    memcpy(patch + 1, &relPatch, sizeof(relPatch));
     memcpy(original_, bytes, kJumpBytes);
     if (!writeVerified(target, patch, kJumpBytes)) {
         VirtualFree(page, 0, MEM_RELEASE);

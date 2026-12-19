@@ -29,10 +29,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     float before=y;
     if(curve0.x!=0&&curve0.y>0){float w=saturate(1-y/curve0.y);y*=1+w*w*(exp2(curve0.x)-1);}
     float peak=curve1.y>0?curve1.y:1000;
-    if(curve0.z>0&&abs(curve0.z-203)>.5&&peak>curve0.z+1)y=peak*pow(max(y/peak,0),log(curve0.z/peak)/log(203/peak));
+    if(curve0.z>0&&abs(curve0.z-203)>.5&&peak>curve0.z+1&&peak>204)y=peak*pow(max(y/peak,0),log(curve0.z/peak)/log(203/peak));
     if(curve0.w>0&&curve1.x>0&&y>curve0.w){InterlockedAdd(stats[2],1);y=curve0.w+(y-curve0.w)/(1+(y-curve0.w)/curve1.x);}
     bool clipped=curve1.y>0&&y>curve1.y;
     // PresentBlit also caps the brightest BT.2020 channel to preserve hue.
-    if(curve1.y>0&&max(max(HdrTo2020(nits*y/before).r,HdrTo2020(nits*y/before).g),HdrTo2020(nits*y/before).b)>curve1.y)clipped=true;
+    if(curve1.y>0){const float3 c2020=HdrTo2020(nits*(y/before));if(max(max(c2020.r,c2020.g),c2020.b)>curve1.y)clipped=true;}
     if(clipped)InterlockedAdd(stats[1],1);
 }

@@ -160,12 +160,12 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uint3 thread : SV
     const uint2 extent = uint2(outW,outH);
     const uint2 origin = group.xy*uint2(tileW,tileH);
     const uint2 count = min(extent-origin, uint2(tileW,tileH));
-    const uint2 pixel = origin + thread.xy;
     const bool write = all(thread.xy < count);
     const int2 sourceLast = int2(sourceW,sourceH) - 1;
 #ifdef VEYRA_RESOLVE_2X
     Reduce2x(origin,lane,thread.xy,write,sourceLast);
 #else
+    const uint2 pixel = origin + thread.xy;
     const float2 factor = float2(sourceW,sourceH)/float2(extent);
     if (all(factor == 1.0)) {
         if (write) VEYRA_WRITE_REDUCED(pixel, ReadLinear(pixel));

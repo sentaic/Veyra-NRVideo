@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$PlayerExe,[Parameter(Mandatory=$true)][string]$OutputDirectory)
+﻿param([Parameter(Mandatory=$true)][string]$PlayerExe,[Parameter(Mandatory=$true)][string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $PlayerExe=(Resolve-Path -LiteralPath $PlayerExe).Path
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)

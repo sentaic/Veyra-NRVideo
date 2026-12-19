@@ -8,7 +8,12 @@ on:
       - 'src/ui/GameSub*'
       - 'src/ui/QmlPlayerBridge.cpp'
       - 'src/ui/bridge/Preferences.cpp'
+      - 'include/veyra/ui/GameSub*'
+      - 'src/ui/bridge/Subtitles.cpp'
       - 'tests/unit/GameSubSubtitlePolicyTests.cpp'
+      - 'apps/veyra-qml/GameSubSelfTest*'
+      - 'apps/veyra/ui/SubtitleOverlay*'
+      - 'tests/integration/SubtitleOverlayTests.cpp'
   pull_request:
     paths:
       - '.github/workflows/radio-subtitles.yml'
@@ -24,6 +29,9 @@ on:
       - 'tests/integration/SubtitleOverlayTests.cpp'
 permissions:
   contents: read
+concurrency:
+  group: radio-subtitles-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: windows-2022
@@ -35,12 +43,14 @@ jobs:
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: scripts/gamesub/requirements.txt
       - run: python -m pip install -r scripts/gamesub/requirements.txt
       - name: Exercise the worker protocol, recognition and OBS using generated data
         env:
           PYTHONPATH: scripts/gamesub/python
         run: python -m unittest discover -s scripts/gamesub/tests -v
-      - run: python -B scripts/i18n/extract.py --check
+      - run: python -X utf8 -B scripts/i18n/extract.py --check
   host-policy:
     runs-on: windows-2022
     timeout-minutes: 5

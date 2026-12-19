@@ -155,7 +155,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if (stage == 3) {                       // which bars are found or followed, and what is remembered
         const float4 before = reset != 0 ? float4(0, 0, 0, 0) : texB[p];
-        float4 after;
+        float4 after = 0;
         bool accepted = false;
         [unroll] for (int kind = 0; kind < 4; ++kind) {
             const float2 j = judge(p, kind);

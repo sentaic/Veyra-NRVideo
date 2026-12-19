@@ -22,6 +22,7 @@
 // This file is byte parsing only - it touches no Windows API, so it can be
 // unit-tested entirely offline. Obtaining the EDID bytes lives in EdidSource.h /
 // PresentSink.cpp.
+#include <cstddef>
 #include <cstdint>
 #include <cmath>
 
@@ -90,18 +91,21 @@ inline EdidPeakResult parseEdidPeak(const uint8_t* data, size_t size) {
         // Only CTA-861 extension blocks (tag 0x02) matter here.
         if (blk[0] != 0x02) continue;
 
-        // Data blocks start at offset 4 and run to the DTD offset (blk[2]). Zero
-        // means there are no DTDs.
+        // Data blocks start at offset 4 and run to the DTD offset (blk[2]).
+        // Per CTA-861, 0 means no DTDs and no data block collection; offsets
+        // outside [4, 127] are reserved/invalid and skipped.
         const size_t dtdOffset = blk[2];
-        const size_t end = dtdOffset ? base + dtdOffset : base + 127;
+        if (dtdOffset < 4 || dtdOffset > 127 || base + dtdOffset > size) continue;
+        const size_t end = base + dtdOffset;
         // Note: each data block is a 1-byte header plus `len` body bytes, so the
         // step is len + 1. An earlier version stepped len + 2, which shifted every
         // following block and made the HDR block unreachable.
-        for (size_t i = base + 4; i + 1 <= end && i + 1 < size;) {
+        for (size_t i = base + 4; i < end;) {
             const uint8_t header = data[i];
             const uint8_t tag = uint8_t(header >> 5);
             const uint8_t len = uint8_t(header & 0x1F);
             if (tag == 0 && len == 0) break;   // padding
+            if (i + 1 + size_t(len) > end) break;
 
             // Extended tag 0x06 = HDR Static Metadata Data Block.
             if (tag == 7 && len >= 2 && data[i + 1] == 0x06) {

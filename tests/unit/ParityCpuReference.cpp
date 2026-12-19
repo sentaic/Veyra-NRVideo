@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -243,6 +244,19 @@ int main()
         }
         check("quantize-within-1-code", worst <= (1.5 / 255.0),
             "worst=" + std::to_string(worst) + " codes=" + std::to_string(worst * 255.0));
+    }
+
+    // 13. Non-finite / out-of-range alpha & channel inputs clamp cleanly without lround UB.
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const Rgba8 qNan = encodeProxy({ nan, -inf, inf }, nan, neutral);
+        const Rgba8 qInf = encodeProxy({ 0.5, 0.5, 0.5 }, inf, neutral);
+        const Rgba8 qNeg = encodeProxy({ -1.0, 0.0, 1e30 }, -1e30, neutral);
+        check("quantize-nonfinite-clamp",
+            qNan.r == 0 && qNan.g == 0 && qNan.b == 255 && qNan.a == 0 &&
+            qInf.a == 255 && qNeg.r == 0 && qNeg.b == 255 && qNeg.a == 0,
+            "NaN/Inf/extreme inputs clamp to [0,255]");
     }
 
     std::printf("PARITY-CPU: %d checks, %d failures\n", g_checks, g_failures);

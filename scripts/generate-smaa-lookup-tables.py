@@ -21,7 +21,7 @@ SEARCH_SHA256 = '3694eae5e9d44b8ebb4415a13f8c7b94dc08a2fc86658434d771c4610fe5744
 
 def dds_payload(path, width, height, bits):
     data = Path(path).read_bytes()
-    if data[:4] != b'DDS ' or struct.unpack_from('<I', data, 4)[0] != 124:
+    if len(data) < 128 or data[:4] != b'DDS ' or struct.unpack_from('<I', data, 4)[0] != 124:
         raise SystemExit(f'{path}: not a DDS file')
     h, w = struct.unpack_from('<2I', data, 12)
     fourcc = data[84:88]
@@ -98,4 +98,5 @@ const uint8_t kSearchTex[kSearchTexBytes]={{
     print(f'wrote {OUT} ({len(text)} bytes)')
 
 
-main()
+if __name__ == '__main__':
+    main()

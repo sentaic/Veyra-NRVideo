@@ -24,11 +24,6 @@ float3 SrgbEncode(float3 c)
     return float3(SrgbEncode1(c.r), SrgbEncode1(c.g), SrgbEncode1(c.b));
 }
 
-float Shoulder(float x)
-{
-    return 0.75 + 0.25 * (1.0 - exp(-5.7780 * (x - 0.75)));
-}
-
 [numthreads(16, 16, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 {

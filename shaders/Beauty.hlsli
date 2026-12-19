@@ -86,9 +86,10 @@ float BeautySkin(float3 display) {
     const float3 c = saturate(display);
     const float3 hsv = BeautyRgbToHsv(c);
     const float luma = BeautyLuma(c);
-    const float soft = bSoftness * 0.18;
+    const float soft = max(bSoftness * 0.18, 0.001);
     const float d = abs(hsv.x - bHueCenter);
-    const float hue = 1.0 - smoothstep(max(bHueRange - soft, 0.001), bHueRange + soft, min(d, 1.0 - d));
+    const float edge0 = max(bHueRange - soft, 0.001);
+    const float hue = 1.0 - smoothstep(edge0, max(bHueRange + soft, edge0 + 0.001), min(d, 1.0 - d));
     return saturate(hue * BeautyRange(hsv.y, bSatMin, bSatMax, soft) * BeautyRange(luma, bLumaMin, bLumaMax, soft));
 }
 

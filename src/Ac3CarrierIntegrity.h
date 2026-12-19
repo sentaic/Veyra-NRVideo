@@ -9,7 +9,7 @@ namespace veyra {
 // IEC 61937 stores AC-3 in swapped 16-bit words. CRC-16/ANSI over the
 // complete syncframe after the sync word has zero residue.
 inline bool validAc3CarrierPayload(uint16_t bits, std::span<const uint8_t> payload) {
-    if (payload.size() < 8 || bits != payload.size() * 8 ||
+    if ((bits & 15u) != 0u || bits < 64u || payload.size() != size_t(bits) / 8u ||
         payload[0] != 0x77 || payload[1] != 0x0b)
         return false;
 

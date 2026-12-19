@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [string]$Root = 'C:\Users\123\Desktop\Veyra DLSS Video Player',
   [Parameter(Mandatory = $true)][string]$QmlBuild,

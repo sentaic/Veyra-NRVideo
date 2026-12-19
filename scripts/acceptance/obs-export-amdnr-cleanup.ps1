@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $repairTestsRoot = [IO.Path]::GetFullPath('E:\项目\Veyra\tests\obs-export-amdnr-20261006')
 $repairVerifyRoot = [IO.Path]::GetFullPath('E:\项目\Veyra\verify\obs-export-amdnr-20261006')
 $repairLogsRoot = [IO.Path]::GetFullPath('E:\项目\Veyra\logs\obs-export-amdnr-20261006')

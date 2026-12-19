@@ -1,4 +1,4 @@
-# Exhaustive real-card sweep: every format index of one video device gets its
+﻿# Exhaustive real-card sweep: every format index of one video device gets its
 # own short capture, and the frame count / drop count decide pass or fail.
 # Rationale: the 1.3.2beta native-path regression broke YUY2 while MJPEG stayed
 # green, so path-level sampling is not enough - each negotiated subtype has its

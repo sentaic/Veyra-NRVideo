@@ -276,6 +276,19 @@ public:
             return true;
         }catch(...){
             active_.store(false,std::memory_order_release);
+            HANDLE opened=INVALID_HANDLE_VALUE;
+            std::filesystem::path partialToRemove;
+            {
+                std::lock_guard lock(mutex_);
+                opened=file_;
+                file_=INVALID_HANDLE_VALUE;
+                partialToRemove=std::move(partial_);
+                pending_.clear();
+            }
+            if(opened!=INVALID_HANDLE_VALUE){
+                CloseHandle(opened);
+                if(!partialToRemove.empty())DeleteFileW(partialToRemove.c_str());
+            }
             return false;
         }
     }
@@ -362,7 +375,8 @@ private:
 
     void run() noexcept {
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
-        std::vector<FrameTraceEvent> batch;batch.reserve(16384);
+        std::vector<FrameTraceEvent> batch;
+        try{batch.reserve(16384);}catch(...){}
         std::string text;
         bool stoppingNow=false;
         while(!stoppingNow){

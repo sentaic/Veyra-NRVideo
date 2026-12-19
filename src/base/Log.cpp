@@ -64,12 +64,19 @@ Logger::~Logger()
 
 void Logger::shutdown()
 {
-    if(writer_.joinable()){
-        flush();
+    flush();
+    std::thread writer;
+    {
+        std::lock_guard lock(mutex_);
         // Writers after this point use the synchronous sink (serialized with the
         // writer by sinkMutex_); a line queued after the writer left was lost.
-        {std::lock_guard lock(mutex_);stopping_=true;async_=false;}
-        writerWake_.notify_one();writer_.join();
+        stopping_ = true;
+        async_ = false;
+        writer = std::move(writer_);
+    }
+    writerWake_.notify_one();
+    if (writer.joinable() && writer.get_id() != std::this_thread::get_id()) {
+        writer.join();
     }
     closeFile();
 }
@@ -84,6 +91,11 @@ namespace {
 std::filesystem::path oldLogPath(const std::filesystem::path& path)
 {
     return path.parent_path()/(path.stem().wstring()+L".old"+path.extension().wstring());
+}
+std::string pathFilenameUtf8(const std::filesystem::path& path)
+{
+    const auto u8 = path.filename().u8string();
+    return {reinterpret_cast<const char*>(u8.data()), u8.size()};
 }
 }
 
@@ -125,8 +137,9 @@ bool Logger::openFile(const std::wstring& path, bool append)
     const auto size=append?std::filesystem::file_size(fsPath,ec):0;
     fileBytes_=ec?0:size;nextRotation_=rotateWhileRunning_;
     if(movedBytes){
+        const std::string oldName = pathFilenameUtf8(oldLogPath(fsPath));
         std::fprintf(file_,"%s t=%lu [INFO ] [log] earlier sessions moved to %s (%llu bytes)\n",timestampUtc().c_str(),GetCurrentThreadId(),
-            oldLogPath(fsPath).filename().string().c_str(),static_cast<unsigned long long>(movedBytes));
+            oldName.c_str(),static_cast<unsigned long long>(movedBytes));
         std::fflush(file_);
     }
     return true;
@@ -147,9 +160,13 @@ bool Logger::rotateLocked(const char* reason)
     if(file_==nullptr)return false;
     std::setvbuf(file_,nullptr,_IOFBF,64*1024);
     std::error_code ec;const auto size=std::filesystem::file_size(current,ec);
-    fileBytes_=ec?0:size;nextRotation_=moved?rotateWhileRunning_:fileBytes_+rotateWhileRunning_;
-    if(moved)std::fprintf(file_,"%s t=%lu [INFO ] [log] rotated reason=%s; the earlier part of this session is in %s (%llu bytes)\n",timestampUtc().c_str(),
-        GetCurrentThreadId(),reason,oldLogPath(current).filename().string().c_str(),static_cast<unsigned long long>(bytes));
+    fileBytes_=ec?0:size;
+    nextRotation_=moved?rotateWhileRunning_:((fileBytes_>UINT64_MAX-rotateWhileRunning_)?UINT64_MAX:fileBytes_+rotateWhileRunning_);
+    if(moved){
+        const std::string oldName = pathFilenameUtf8(oldLogPath(current));
+        std::fprintf(file_,"%s t=%lu [INFO ] [log] rotated reason=%s; the earlier part of this session is in %s (%llu bytes)\n",timestampUtc().c_str(),
+            GetCurrentThreadId(),reason,oldName.c_str(),static_cast<unsigned long long>(bytes));
+    }
     else std::fprintf(file_,"%s t=%lu [WARN ] [log] rotation refused error=%lu; continuing in this file\n",timestampUtc().c_str(),GetCurrentThreadId(),error);
     std::fflush(file_);bufferedLogBytes_=0;lastFileFlushTick_=GetTickCount64();
     return moved;
@@ -175,6 +192,8 @@ bool Logger::startAsync()
 {
     std::lock_guard lock(mutex_);
     if(async_)return true;
+    if(writer_.joinable())return false;
+    stopping_=false;
     try{writer_=std::thread([this]{writerLoop();});async_=true;return true;}
     catch(...){return false;}
 }
@@ -188,8 +207,10 @@ Logger::AsyncStats Logger::asyncStats()
 void Logger::write(LogLevel level, const char* component, const std::string& message)
 {
     const unsigned long threadId = GetCurrentThreadId();
+    const std::string timestamp = timestampUtc();
+    const char* safeComponent = component ? component : "";
     std::string line = std::format("{} t={} [{}] [{}] {}",
-        timestampUtc(), threadId, levelTag(level), component, message);
+        timestamp, threadId, levelTag(level), safeComponent, message);
 
     // Diagnostic extraction runs before taking the global lock and uses
     // precompiled expressions: this path is reached from the capture callback
@@ -201,8 +222,8 @@ void Logger::write(LogLevel level, const char* component, const std::string& mes
         static const auto& sehPattern = *new std::regex("seh[=: ]+(0x[0-9a-f]+|[0-9]+)",std::regex::icase|std::regex::optimize);
         static const auto& nvofPattern = *new std::regex("(?:status|st)[=: ]+(0x[0-9a-f]+|[0-9]+)",std::regex::icase|std::regex::optimize);
         static const auto& ngxPattern = *new std::regex("(?:result[=: ]+|failed +)(0x[0-9a-f]+|[0-9]+)",std::regex::icase|std::regex::optimize);
-        auto event=threadDiagnosticContext;event.timestamp=timestampUtc();event.severity=levelTag(level);event.component=component;
-        auto extract=[&](const std::regex& pattern)->std::optional<uint64_t>{std::smatch m;if(std::regex_search(message,m,pattern)){try{return std::stoull(m[1].str(),nullptr,m[1].str().starts_with("0x")?16:10);}catch(...){}}return {};};
+        auto event=threadDiagnosticContext;event.timestamp=timestamp;event.severity=levelTag(level);event.component=safeComponent;
+        auto extract=[&](const std::regex& pattern)->std::optional<uint64_t>{std::smatch m;if(std::regex_search(message,m,pattern)){try{const std::string token=m[1].str();const int base=(token.size()>=2&&token[0]=='0'&&(token[1]=='x'||token[1]=='X'))?16:10;return std::stoull(token,nullptr,base);}catch(...){}}return {};};
         if(auto c=extract(hrPattern))event.hresult=c;
         if(auto c=extract(sehPattern))event.seh=c;
         if(event.component.find("nvof")!=std::string::npos){if(auto c=extract(nvofPattern))event.nvof=c;}
@@ -238,11 +259,13 @@ void Logger::write(LogLevel level, const char* component, const std::string& mes
 void Logger::writeSink(LogLevel level,const std::string& line)
 {
     if (consoleEnabled_) {
-        std::fprintf(stdout, "%s\n", line.c_str());
+        std::fwrite(line.data(), 1, line.size(), stdout);
+        std::fputc('\n', stdout);
         std::fflush(stdout);
     }
     if (file_ != nullptr) {
-        std::fprintf(file_, "%s\n", line.c_str());
+        std::fwrite(line.data(), 1, line.size(), file_);
+        std::fputc('\n', file_);
         bufferedLogBytes_+=line.size()+1;fileBytes_+=line.size()+1;
         if(nextRotation_&&fileBytes_>=nextRotation_){rotateLocked("size");return;}
         const auto tick=GetTickCount64();
@@ -325,7 +348,7 @@ bool verboseFrameLogs()
 
 
 void Logger::diagnosticContext(diagnostics::DiagnosticEvent event){threadDiagnosticContext=std::move(event);}
-std::string Logger::latestProblem(){std::lock_guard lock(mutex_);return diagnostics::redact(latestProblem_);}
+std::string Logger::latestProblem(){std::string copy;{std::lock_guard lock(mutex_);copy=latestProblem_;}return diagnostics::redact(copy);}
 void Logger::recordFrame(diagnostics::FrameTraceEvent event){
     {std::lock_guard lock(traceMutex_);frameTrace_.add(event);}
     diagnostics::recordPrivateFrame(event);

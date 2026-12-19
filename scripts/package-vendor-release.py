@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = Path('E:/项目/Veyra')
+BASE = Path(os.environ.get('VEYRA_ARTIFACTS_ROOT') or 'E:/项目/Veyra')
 spec = importlib.util.spec_from_file_location('qml_package', ROOT / 'scripts/package-qml-release.py')
 pkg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pkg)
@@ -106,8 +106,13 @@ def check_vendor(stage, flavor):
 def signature_audit(paths):
     env = {k: v for k, v in os.environ.items() if k.upper() != 'PSMODULEPATH'}
     env['VEYRA_VENDOR_AUDIT'] = json.dumps([str(p) for p in paths])
-    script = r'''$ErrorActionPreference='Stop'; $rows=foreach($p in ($env:VEYRA_VENDOR_AUDIT | ConvertFrom-Json)) { $s=Get-AuthenticodeSignature -LiteralPath $p; $v=(Get-Item -LiteralPath $p).VersionInfo; [pscustomobject]@{name=[IO.Path]::GetFileName($p);version="$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)";signature=[string]$s.Status;signer=$s.SignerCertificate.Subject} }; $rows | ConvertTo-Json -Depth 4'''
-    rows = json.loads(subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], env=env, timeout=120).decode('utf-8-sig'))
+    script = r'''$ErrorActionPreference='Stop'; $rows=foreach($p in ($env:VEYRA_VENDOR_AUDIT | ConvertFrom-Json)) { $s=Get-AuthenticodeSignature -LiteralPath $p; $v=(Get-Item -LiteralPath $p).VersionInfo; [pscustomobject]@{name=[IO.Path]::GetFileName($p);version="$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)";signature=[string]$s.Status;signer=if($s.SignerCertificate){$s.SignerCertificate.Subject}else{''}} }; @($rows) | ConvertTo-Json -Depth 4'''
+    raw = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], env=env, timeout=120).decode('utf-8-sig').strip()
+    rows = json.loads(raw) if raw else []
+    if rows is None:
+        rows = []
+    elif isinstance(rows, dict):
+        rows = [rows]
     for row in rows:
         assert row['signature'] == 'Valid', row
     return {r['name']: r for r in rows}

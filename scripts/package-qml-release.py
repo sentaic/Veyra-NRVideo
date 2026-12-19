@@ -185,19 +185,22 @@ def stage_openssl_runtime(build_dir, cache, copy_fn):
     """Stage OpenSSL 3 runtime DLLs and guard against build-dir vs prefix drift."""
     build_dir = Path(build_dir)
     ossl_inc = re.search(r'^OPENSSL_INCLUDE_DIR:[^=]+=(.+)$', cache, re.M)
-    ossl_bin = (Path(ossl_inc.group(1)).parent / 'bin') if ossl_inc else None
+    ossl_inc_val = ossl_inc.group(1).strip() if ossl_inc else ''
+    ossl_bin = (Path(ossl_inc_val).parent / 'bin') if (ossl_inc_val and not ossl_inc_val.endswith('-NOTFOUND')) else None
     staged = {}
     for ossl_dll in OPENSSL_RUNTIME_FILES:
         built_dll = build_dir / ossl_dll
         prefix_dll = (ossl_bin / ossl_dll) if ossl_bin else None
         has_built = built_dll.is_file()
         has_prefix = bool(prefix_dll and prefix_dll.is_file())
-        if has_built and has_prefix and digest(built_dll) != digest(prefix_dll):
+        built_sha = digest(built_dll) if has_built else None
+        prefix_sha = digest(prefix_dll) if has_prefix else None
+        if has_built and has_prefix and built_sha != prefix_sha:
             raise ValueError('OpenSSL runtime differs from the linked build deployment: ' + ossl_dll)
         if has_built:
-            source_path, origin = built_dll, 'build'
+            source_path, origin, source_sha = built_dll, 'build', built_sha
         elif has_prefix:
-            source_path, origin = prefix_dll, 'openssl-prefix'
+            source_path, origin, source_sha = prefix_dll, 'openssl-prefix', prefix_sha
         else:
             continue
         copy_fn(source_path, ossl_dll)
@@ -205,7 +208,7 @@ def stage_openssl_runtime(build_dir, cache, copy_fn):
             path=ossl_dll,
             source=origin,
             size=source_path.stat().st_size,
-            sha256=digest(source_path),
+            sha256=source_sha,
         )
     return staged
 
@@ -293,7 +296,7 @@ def verify_zip(path, unsigned_manifest=None):
             info = z.getinfo(prefix + r['path'])
             with z.open(info) as stream:
                 actual = hashlib.file_digest(stream, 'sha256').hexdigest()
-            if info.file_size != r['size'] or actual != r['sha256']:
+            if info.file_size != r['size'] or actual != r['sha256'].lower():
                 raise ValueError('ZIP identity mismatch: ' + r['path'])
             verified_by_path[r['path'].lower()] = (info.file_size, actual, r['path'])
         if REQUIRED - {r['path'] for r in records}:
@@ -404,14 +407,14 @@ def audit_ffmpeg(prefix):
     module_manifest = prefix / 'share/ffmpeg/veyra-filter-build.json'
     if module_manifest.is_file():
         module = json.loads(module_manifest.read_text(encoding='utf8'))
-        if module['sourceCommit'] != 'bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa' or module['patchSha256'] != digest(ROOT / 'scripts/ffmpeg/deinterlace-d3d12-async.patch'):
+        if module['sourceCommit'] != 'bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa' or module['patchSha256'].lower() != digest(ROOT / 'scripts/ffmpeg/deinterlace-d3d12-async.patch'):
             raise ValueError('Deinterlacing module provenance mismatch')
         for record in module['files']:
-            if record['name'] != 'avfilter-12.dll' or digest(prefix / 'bin' / record['name']) != record['sha256']:
+            if record['name'] != 'avfilter-12.dll' or digest(prefix / 'bin' / record['name']) != record['sha256'].lower():
                 raise ValueError('Deinterlacing module identity mismatch')
             build['files'].append(record)
         source = module['correspondingSource']
-        if digest(Path(source['archive'])) != source['sha256']:
+        if digest(Path(source['archive'])) != source['sha256'].lower():
             raise ValueError('Deinterlacing module corresponding source missing or changed')
         build['filterModule'] = module
     return build
@@ -462,7 +465,14 @@ def main():
     if not args.output.resolve().is_relative_to(artifacts):
         raise ValueError(f'Candidate output must stay in the artifact tree ({artifacts})')
     cache = (args.build / 'CMakeCache.txt').read_text(encoding='utf8')
-    ffmpeg = args.ffmpeg_root or Path(re.search(r'^VEYRA_FFMPEG_ROOT:[^=]+=(.+)$', cache, re.M).group(1))
+    if args.ffmpeg_root:
+        ffmpeg = args.ffmpeg_root
+    else:
+        ffmpeg_match = re.search(r'^VEYRA_FFMPEG_ROOT:[^=]+=(.+)$', cache, re.M)
+        ffmpeg_val = ffmpeg_match.group(1).strip() if ffmpeg_match else ''
+        if not ffmpeg_val or ffmpeg_val.endswith('-NOTFOUND'):
+            raise ValueError('CMakeCache.txt is missing VEYRA_FFMPEG_ROOT; pass --ffmpeg-root')
+        ffmpeg = Path(ffmpeg_val)
     ffbuild = audit_ffmpeg(ffmpeg)
     if re.search(r'^VEYRA_ENABLE_DEINTERLACE:BOOL=ON$', cache, re.M) and 'filterModule' not in ffbuild:
         raise ValueError('This build enables deinterlacing but its filter module is missing from the dependency prefix')
@@ -472,7 +482,9 @@ def main():
         raise FileExistsError('Refusing to reuse a candidate')
     stage.mkdir(parents=True)
     env = os.environ.copy()
-    tmp = Path(tempfile.mkdtemp(prefix='package-' + args.label + '-', dir=artifacts / 'tmp'))
+    tmp_root = artifacts / 'tmp'
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix='package-' + args.label + '-', dir=tmp_root))
     env.update(TEMP=str(tmp), TMP=str(tmp))
     system_root = os.environ.get('SystemRoot', r'C:\Windows')
     # Isolate windeployqt PATH from host user apps (prevents third-party
@@ -505,9 +517,11 @@ def main():
     if re.search(r'^VEYRA_ENABLE_LIBDOVI:BOOL=ON$', cache, re.M):
         root_match = re.search(r'^VEYRA_LIBDOVI_ROOT:[^=]+=(.+)$', cache, re.M)
         dll_match = re.search(r'^VEYRA_LIBDOVI_RUNTIME:[^=]+=(.+)$', cache, re.M)
-        if not root_match or not dll_match:
+        root_val = root_match.group(1).strip() if root_match else ''
+        dll_val = dll_match.group(1).strip() if dll_match else ''
+        if not root_val or not dll_val or root_val.endswith('-NOTFOUND') or dll_val.endswith('-NOTFOUND'):
             raise ValueError('libdovi enabled without an external runtime prefix')
-        dovi_root, dovi_dll = Path(root_match.group(1)), Path(dll_match.group(1))
+        dovi_root, dovi_dll = Path(root_val), Path(dll_val)
         if dovi_dll.name not in {'dolby_vision.dll', 'dovi.dll', 'libdovi.dll'}:
             raise ValueError('Unexpected libdovi runtime name')
         built_dll = args.build / dovi_dll.name

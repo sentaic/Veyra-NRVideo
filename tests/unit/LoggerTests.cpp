@@ -92,5 +92,26 @@ int wmain(int argc,wchar_t** argv){
         {auto owned=std::make_unique<veyra::Logger>();auto& logger=*owned;logger.setConsoleEnabled(false);logger.openFile((out/L"destructor.log").wstring());logger.startAsync();logger.write(veyra::LogLevel::Info,"shutdown","DESTRUCTOR_MARKER");}
         check(read(out/L"destructor.log").find("DESTRUCTOR_MARKER")!=std::string::npos,"destructor drains and flushes queued output");
     }
+    {
+        auto owned=std::make_unique<veyra::Logger>();auto& logger=*owned;logger.setConsoleEnabled(false);
+        const auto unicodeLog=out/L"日志-rotation.log";
+        const auto unicodeOld=out/L"日志-rotation.old.log";
+        std::filesystem::remove(unicodeLog);std::filesystem::remove(unicodeOld);
+        logger.setRotation(0,256);
+        check(logger.openFile(unicodeLog.wstring()),"unicode log filename opens");
+        for(int i=0;i<10;++i)logger.write(veyra::LogLevel::Info,"unicode","entry="+std::to_string(i)+" "+std::string(48,'u'));
+        logger.write(veyra::LogLevel::Error,"dxgi","present failed HRESULT=0X887A0005");
+        std::string withNul="before";withNul.push_back('\0');withNul+="after";
+        logger.write(veyra::LogLevel::Info,"nul",withNul);
+        logger.write(veyra::LogLevel::Info,nullptr,"null component safe");
+        logger.closeFile();
+        const auto report=logger.diagnosticReport();
+        const auto text=read(unicodeOld)+read(unicodeLog);
+        check(std::filesystem::exists(unicodeOld),"unicode filename rotation creates .old file without throwing");
+        check(report.find("HRESULT=0x887A0005")!=std::string::npos,"uppercase 0X hex HRESULT is parsed accurately");
+        check(text.find(withNul)!=std::string::npos,"embedded NUL in log line does not truncate trailing payload");
+        check(text.find("null component safe")!=std::string::npos,"null component pointer is handled safely");
+        check(logger.latestProblem().find("0X887A0005")!=std::string::npos,"latestProblem returns last warning/error");
+    }
     return failures?1:0;
 }

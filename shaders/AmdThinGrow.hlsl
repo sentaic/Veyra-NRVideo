@@ -93,7 +93,6 @@ cbuffer Constants : register(b0)
     float testModel, pad57, pad58, pad59;   // object-3 test only (VEYRA_AMD_TEST_MODEL): 1 the object model's solution x 1e7, 2 the same without the sanity check
 };
 
-static const uint LIST_MAX = 4096;
 static const uint CAND_MAX = 16384;   // candidates searched per round (one group each, 128 x 128 groups)
 static const int CELL = 8;           // background reference cell, blocks
 static const int TILE = 8;           // object tiles for the distance to the object, blocks
@@ -399,49 +398,13 @@ float kth(float2 v[9], uint n, uint comp, uint k)
 
 float2 median9(float2 v[9], uint n)
 {
-    float2 m;
+    float2 m = 0;
     [unroll] for (uint c = 0; c < 2; ++c)
     {
         const float x = (n & 1) ? kth(v, n, c, n / 2) : 0.5 * (kth(v, n, c, n / 2 - 1) + kth(v, n, c, n / 2));
         if (c == 0) m.x = x; else m.y = x;
     }
     return m;
-}
-
-// median of the object's vectors within 4 blocks (9x9), by bisection over the texture
-bool objectMedian(int2 b, out float2 med)
-{
-    uint n = 0; float2 lo = 1e9, hi = -1e9;
-    [loop] for (int dy = -4; dy <= 4; ++dy)
-        [loop] for (int dx = -4; dx <= 4; ++dx)
-        {
-            const int2 q = b + int2(dx, dy);
-            if (!inGrid(q)) continue;
-            const float4 o = objF[q];
-            if (o.z > 0) { ++n; lo = min(lo, o.xy); hi = max(hi, o.xy); }
-        }
-    med = 0;
-    if (n == 0) return false;
-    const uint need = (n + 1) / 2;
-    [unroll] for (uint c = 0; c < 2; ++c)
-    {
-        float l = (c ? lo.y : lo.x) - 0.01, h = c ? hi.y : hi.x;
-        [loop] for (int it = 0; it < 14; ++it)
-        {
-            const float mid = 0.5 * (l + h); uint cnt = 0;
-            [loop] for (int dy = -4; dy <= 4; ++dy)
-                [loop] for (int dx = -4; dx <= 4; ++dx)
-                {
-                    const int2 q = b + int2(dx, dy);
-                    if (!inGrid(q)) continue;
-                    const float4 o = objF[q];
-                    if (o.z > 0 && (c ? o.y : o.x) <= mid) ++cnt;
-                }
-            if (cnt >= need) h = mid; else l = mid;
-        }
-        if (c == 0) med.x = h; else med.y = h;
-    }
-    return true;
 }
 
 [numthreads(8, 8, 1)]
@@ -526,7 +489,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint tid : SV_
                 if (it == 6) gsE[6] = t[1] > 0 ? t[0] / t[1] : 1e9;
                 else
                 {
-                    float3x3 inv;
+                    float3x3 inv = (float3x3)0;
                     // object-6 (audit 1.2): the spread before the solve; a rank-deficient set gets the translation even when inverse3 fails
                     const bool hasN = t[5] >= 20, spread = hasN && (testModel > 3.5 || wellSpread(t, SPREAD_CAM)) && !(testModel > 5.5);   // test 6: as if inverse3 failed
                     const bool invOk = spread && inverse3(float3(t[0], t[1], t[2]), float3(t[1], t[3], t[4]), float3(t[2], t[4], t[5]), inv);
@@ -594,7 +557,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint tid : SV_
                 float t[12];
                 [unroll] for (int j = 0; j < 12; ++j) t[j] = 0;
                 for (uint r = 0; r < 64; ++r) [unroll] for (int j = 0; j < 12; ++j) t[j] += gsSum[r][j];
-                float3x3 inv;
+                float3x3 inv = (float3x3)0;
                 const bool hasN = t[5] >= 6, spread = hasN && (testModel > 3.5 || wellSpread(t, SPREAD_OBJ));   // object-6 (1.2)
                 const bool invOk = spread && inverse3(float3(t[0], t[1], t[2]), float3(t[1], t[3], t[4]), float3(t[2], t[4], t[5]), inv);
                 const float3 sx = invOk ? mul(inv, float3(t[6], t[7], t[8])) : float3(0, 0, hasN ? t[8] / t[5] : 0);
@@ -658,7 +621,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint tid : SV_
             float t[12];
             [unroll] for (int j = 0; j < 12; ++j) t[j] = 0;
             for (uint r = 0; r < 64; ++r) [unroll] for (int j = 0; j < 12; ++j) t[j] += gsSum[r][j];
-            float3x3 inv;
+            float3x3 inv = (float3x3)0;
             const bool hasN = okH && t[5] >= 3, spread = hasN && (testModel > 3.5 || wellSpread(t, SPREAD_OBJ));   // object-6 (1.2)
             const bool invOk = spread && inverse3(float3(t[0], t[1], t[2]), float3(t[1], t[3], t[4]), float3(t[2], t[4], t[5]), inv);
             float3 sx = invOk ? mul(inv, float3(t[6], t[7], t[8])) : float3(0, 0, hasN ? t[8] / t[5] : 0);

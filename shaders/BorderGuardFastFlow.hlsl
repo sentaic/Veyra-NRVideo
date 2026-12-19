@@ -91,21 +91,6 @@ float patchSad5x5Cached(float3 sp[13], bool spIn[13], int2 p, int2 d, int w, int
     return (cnt >= 4.0) ? (s / cnt) : 1.0;
 }
 
-float localContrast(int2 p, int w, int h, int radius) {
-    float3 lo = float3(1.0, 1.0, 1.0);
-    float3 hi = float3(0.0, 0.0, 0.0);
-    for (int oy = -radius; oy <= radius; ++oy) {
-        for (int ox = -radius; ox <= radius; ++ox) {
-            const int2 q = clamp(p + int2(ox, oy), int2(0, 0), int2(w - 1, h - 1));
-            const float3 c = srcColor.Load(int3(q, 0)).rgb;
-            lo = min(lo, c);
-            hi = max(hi, c);
-        }
-    }
-    const float3 span = hi - lo;
-    return max(span.r, max(span.g, span.b));
-}
-
 // Tiny minimum-displacement penalty breaks ties cleanly along 1D vertical/horizontal bars
 // (solves the aperture problem without biasing genuine texture matches).
 float regPenalty(int2 d) {

@@ -197,7 +197,7 @@ struct HuffTable {
                                 const int half = 1 << (size - 1);
                                 const int nExtra = 1 << size;
                                 for (int extra = 0; extra < nExtra; ++extra) {
-                                    const int val = extra < half ? (extra + ((-1 << size) + 1)) : extra;
+                                    const int val = extra < half ? (extra + (int(~0u << size) + 1)) : extra;
                                     const int32_t acEntry = int32_t(uint32_t(val) << 16) | (total << 4) | run;
                                     const int acBase = (((code + i) << size) | extra) << acShift;
                                     for (int r = 0; r < acRepeat; ++r) fastAc[acBase + r] = acEntry;
@@ -232,6 +232,15 @@ inline uint32_t bswap32(uint32_t v)
 #endif
 }
 
+inline uint64_t bswap64(uint64_t v)
+{
+#if defined(_MSC_VER)
+    return _byteswap_uint64(v);
+#else
+    return __builtin_bswap64(v);
+#endif
+}
+
 // MSB-first JPEG entropy bit reader.
 // Invariant: valid bits occupy the top `bitCount` bits of `bitBuf`; all lower
 // `64 - bitCount` bits are zero. `ptr` never advances past a non-stuffed
@@ -239,16 +248,18 @@ inline uint32_t bswap32(uint32_t v)
 struct BitReader {
     const uint8_t* ptr = nullptr;
     const uint8_t* end = nullptr;
+    const uint8_t* safeEnd8 = nullptr;
     uint64_t bitBuf = 0;
     int bitCount = 0;
     bool eof = false;
 
     BitReader(const uint8_t* begin, const uint8_t* finish)
-        : ptr(begin), end(finish) {}
+        : ptr(begin), end(finish),
+          safeEnd8(size_t(finish - begin) >= 8u ? (finish - 7) : begin) {}
 
 #if defined(_MSC_VER)
     __declspec(noinline)
-    #endif
+#endif
     void refillSlow()
     {
         if (eof) return;
@@ -264,12 +275,12 @@ struct BitReader {
             }
         }
         while (bitCount <= 56) {
-            if (ptr >= end) { eof = true; return; }
+            if (ptr >= end) { eof = true; safeEnd8 = ptr; return; }
             const uint8_t b = *ptr++;
             if (b == 0xFFu) {
-                if (ptr >= end) { eof = true; return; }
+                if (ptr >= end) { eof = true; safeEnd8 = ptr; return; }
                 const uint8_t next = *ptr++;
-                if (next != 0x00u) { ptr -= 2; eof = true; return; }
+                if (next != 0x00u) { ptr -= 2; eof = true; safeEnd8 = ptr; return; }
             }
             bitBuf |= uint64_t(b) << (56 - bitCount);
             bitCount += 8;
@@ -336,7 +347,7 @@ struct BitReader {
         const int v = int(bitBuf >> (64 - nbits));
         bitBuf <<= nbits;
         bitCount -= nbits;
-        out = v + (negMask & ((-1 << nbits) + 1));
+        out = v + (negMask & (int(~0u << nbits) + 1));
         return true;
     }
 
@@ -349,6 +360,7 @@ struct BitReader {
             bitBuf = 0;
             bitCount = 0;
             eof = false;
+            safeEnd8 = size_t(end - ptr) >= 8u ? (end - 7) : ptr;
             return true;
         }
         while (ptr < end) {
@@ -361,6 +373,7 @@ struct BitReader {
             bitBuf = 0;
             bitCount = 0;
             eof = false;
+            safeEnd8 = size_t(end - ptr) >= 8u ? (end - 7) : ptr;
             return true;
         }
         return false;
@@ -501,124 +514,215 @@ __forceinline void transpose8x8_epi16(
     r7 = _mm_unpackhi_epi64(s3, s7);
 }
 
-// Decode one 8x8 block (stored in transposed zigzag order during entropy decode)
-// and emit 8x8 uint8 pixels into `out` with row stride `OutStride`.
-template <unsigned OutStride>
-__forceinline bool decodeBlock8x8(
+// Force-inlined 64-bit refill operating on caller's local register variables
+// (avoids MSVC lambda closure spills and BitReader store-forwarding stalls).
+__forceinline void fastRefill64(
+    BitReader& br, const uint8_t*& ptr, const uint8_t*& safeEnd8, uint64_t& bitBuf, int& bitCount)
+{
+    if (ptr < safeEnd8) {
+        uint64_t w;
+        std::memcpy(&w, ptr, 8);
+        const uint64_t inv = ~w;
+        if (((inv - 0x0101010101010101ull) & w & 0x8080808080808080ull) == 0ull) {
+            const int newCount = bitCount | 56;
+            const int shiftMask = 64 - newCount;
+            bitBuf |= (bswap64(w) >> bitCount) & (~0ull << shiftMask);
+            ptr += 7 - (bitCount >> 3);
+            bitCount = newCount;
+            return;
+        }
+    }
+    br.ptr = ptr;
+    br.bitBuf = bitBuf;
+    br.bitCount = bitCount;
+    br.refillSlow();
+    ptr = br.ptr;
+    safeEnd8 = br.safeEnd8;
+    bitBuf = br.bitBuf;
+    bitCount = br.bitCount;
+}
+
+__forceinline int fastDecodeHuff(
+    BitReader& br, const uint8_t*& ptr, const uint8_t*& safeEnd8, uint64_t& bitBuf, int& bitCount,
+    const HuffTable& table)
+{
+    if (bitCount < 16) fastRefill64(br, ptr, safeEnd8, bitBuf, bitCount);
+    const uint16_t entry = table.fast[bitBuf >> (64 - kFastHuffBits)];
+    if (entry) {
+        const int len = entry >> 8;
+        if (len > bitCount) return -1;
+        bitBuf <<= len;
+        bitCount -= len;
+        return entry & 0xFF;
+    }
+    return BitReader::decodeHuffSlow(table, bitBuf, bitCount);
+}
+
+__forceinline bool fastReceiveExtend(
+    BitReader& br, const uint8_t*& ptr, const uint8_t*& safeEnd8, uint64_t& bitBuf, int& bitCount,
+    int nbits, int& out)
+{
+    if (nbits == 0) { out = 0; return true; }
+    if (bitCount < nbits) fastRefill64(br, ptr, safeEnd8, bitBuf, bitCount);
+    if (bitCount < nbits) return false;
+    const int32_t negMask = ~int32_t(int64_t(bitBuf) >> 63);
+    const int v = int(bitBuf >> (64 - nbits));
+    bitBuf <<= nbits;
+    bitCount -= nbits;
+    out = v + (negMask & (int(~0u << nbits) + 1));
+    return true;
+}
+
+// Decode one 8x8 block's entropy stream into `coeff` (transposed zigzag order)
+// while keeping hot BitReader state in local registers with 64-bit fast refills.
+// Returns -1 on corrupt/truncated input, 0 for DC-only (dcValOut written, coeff
+// untouched), or 1 when AC coefficients are present (coeff[0..63] populated).
+template <bool UseAvx2 = false>
+__forceinline int decodeEntropyBlock(
     BitReader& br,
     const HuffTable& dcTable,
     const HuffTable& acTable,
     const QuantTable& quant,
     int& dcPred,
-    uint8_t* out)
+    int16_t* coeff,
+    int16_t& dcValOut)
 {
-    const int dcSym = br.decodeHuff(dcTable);
-    if (dcSym < 0 || dcSym > 11) return false;
-    int dcDiff = 0;
-    if (!br.receiveExtendChecked(dcSym, dcDiff)) return false;
-    dcPred += dcDiff;
-    const int16_t dcVal = int16_t(dcPred * quant.zigzag[0]);
+    const uint8_t* ptr = br.ptr;
+    const uint8_t* safeEnd8 = br.safeEnd8;
+    uint64_t bitBuf = br.bitBuf;
+    int bitCount = br.bitCount;
 
-    if (br.bitCount < kFastHuffBits) br.refill();
-    const int32_t firstFa = acTable.fastAc[br.bitBuf >> (64 - kFastHuffBits)];
+    const int dcSym = fastDecodeHuff(br, ptr, safeEnd8, bitBuf, bitCount, dcTable);
+    if (dcSym < 0 || dcSym > 11) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
+    int dcDiff = 0;
+    if (!fastReceiveExtend(br, ptr, safeEnd8, bitBuf, bitCount, dcSym, dcDiff)) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
+    // Wrap in uint32_t to prevent signed overflow UB on corrupt streams.
+    dcPred = int(uint32_t(dcPred) + uint32_t(dcDiff));
+    const int16_t dcVal = int16_t(uint32_t(dcPred) * uint32_t(uint16_t(quant.zigzag[0])));
+
+    if (bitCount < kFastHuffBits) fastRefill64(br, ptr, safeEnd8, bitBuf, bitCount);
+    const int32_t firstFa = acTable.fastAc[bitBuf >> (64 - kFastHuffBits)];
     int firstAc = 0;
     bool haveFirstFa = false;
     if (firstFa != 0) {
         const int total = (firstFa >> 4) & 0x0F;
-        if (total > br.bitCount) return false;
-        br.bitBuf <<= total;
-        br.bitCount -= total;
+        if (total > bitCount) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
+        bitBuf <<= total;
+        bitCount -= total;
         if ((firstFa >> 16) == 0) {
-            const uint8_t v = uint8_t(std::clamp(((int(dcVal) + 4) >> 3) + 128, 0, 255));
-            const uint64_t fill = uint64_t(v) * 0x0101010101010101ull;
-            for (unsigned r = 0; r < 8u; ++r) {
-                std::memcpy(out + r * OutStride, &fill, 8);
-            }
-            return true;
+            dcValOut = dcVal;
+            br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount;
+            return 0;
         }
         haveFirstFa = true;
     } else {
-        firstAc = br.decodeHuff(acTable);
-        if (firstAc < 0) return false;
+        firstAc = fastDecodeHuff(br, ptr, safeEnd8, bitBuf, bitCount, acTable);
+        if (firstAc < 0) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
         if (firstAc == 0) {
-            const uint8_t v = uint8_t(std::clamp(((int(dcVal) + 4) >> 3) + 128, 0, 255));
-            const uint64_t fill = uint64_t(v) * 0x0101010101010101ull;
-            for (unsigned r = 0; r < 8u; ++r) {
-                std::memcpy(out + r * OutStride, &fill, 8);
-            }
-            return true;
+            dcValOut = dcVal;
+            br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount;
+            return 0;
         }
     }
 
-    alignas(16) int16_t coeff[64];
-    const __m128i z = _mm_setzero_si128();
-    _mm_store_si128(reinterpret_cast<__m128i*>(coeff +  0), z);
-    _mm_store_si128(reinterpret_cast<__m128i*>(coeff +  8), z);
-    _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 16), z);
-    _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 24), z);
-    _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 32), z);
-    _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 40), z);
-    _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 48), z);
-    _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 56), z);
+    if constexpr (UseAvx2) {
+        const __m256i z = _mm256_setzero_si256();
+        _mm256_store_si256(reinterpret_cast<__m256i*>(coeff +  0), z);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(coeff + 16), z);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(coeff + 32), z);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(coeff + 48), z);
+    } else {
+        const __m128i z = _mm_setzero_si128();
+        _mm_store_si128(reinterpret_cast<__m128i*>(coeff +  0), z);
+        _mm_store_si128(reinterpret_cast<__m128i*>(coeff +  8), z);
+        _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 16), z);
+        _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 24), z);
+        _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 32), z);
+        _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 40), z);
+        _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 48), z);
+        _mm_store_si128(reinterpret_cast<__m128i*>(coeff + 56), z);
+    }
     coeff[0] = dcVal;
 
     int k = 1;
     if (haveFirstFa) {
         k += firstFa & 0x0F;
-        if (k >= 64) return false;
+        if (k >= 64) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
         coeff[kZigzagTransposed[k]] = int16_t((firstFa >> 16) * quant.zigzag[k]);
         ++k;
     } else {
         const int run = firstAc >> 4;
         const int size = firstAc & 0x0F;
         if (size == 0) {
-            if (run == 15) k += 16;
-            else k = 64; // EOB
+            if (run == 15) {
+                if (k + 16 > 64) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
+                k += 16;
+            } else {
+                k = 64; // EOB
+            }
         } else {
             k += run;
-            if (k >= 64) return false;
+            if (k >= 64) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
             int ac = 0;
-            if (!br.receiveExtendChecked(size, ac)) return false;
+            if (!fastReceiveExtend(br, ptr, safeEnd8, bitBuf, bitCount, size, ac)) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
             coeff[kZigzagTransposed[k]] = int16_t(ac * quant.zigzag[k]);
             ++k;
         }
     }
 
     while (k < 64) {
-        if (br.bitCount < kFastHuffBits) br.refill();
-        const int32_t fa = acTable.fastAc[br.bitBuf >> (64 - kFastHuffBits)];
+        if (bitCount < kFastHuffBits) fastRefill64(br, ptr, safeEnd8, bitBuf, bitCount);
+        const int32_t fa = acTable.fastAc[bitBuf >> (64 - kFastHuffBits)];
         if (fa != 0) {
             const int total = (fa >> 4) & 0x0F;
-            if (total > br.bitCount) return false;
-            br.bitBuf <<= total;
-            br.bitCount -= total;
+            if (total > bitCount) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
+            bitBuf <<= total;
+            bitCount -= total;
             const int val = fa >> 16;
             if (val == 0) break; // EOB
             k += fa & 0x0F;
-            if (k >= 64) return false;
+            if (k >= 64) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
             coeff[kZigzagTransposed[k]] = int16_t(val * quant.zigzag[k]);
             ++k;
             continue;
         }
-        const int sym = br.decodeHuff(acTable);
-        if (sym < 0) return false;
+        const int sym = fastDecodeHuff(br, ptr, safeEnd8, bitBuf, bitCount, acTable);
+        if (sym < 0) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
         const int run = sym >> 4;
         const int size = sym & 0x0F;
         if (size == 0) {
             if (run == 15) {
+                if (k + 16 > 64) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
                 k += 16;
                 continue;
             }
             break; // EOB
         }
         k += run;
-        if (k >= 64) return false;
+        if (k >= 64) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
         int ac = 0;
-        if (!br.receiveExtendChecked(size, ac)) return false;
+        if (!fastReceiveExtend(br, ptr, safeEnd8, bitBuf, bitCount, size, ac)) { br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount; return -1; }
         coeff[kZigzagTransposed[k]] = int16_t(ac * quant.zigzag[k]);
         ++k;
     }
 
+    br.ptr = ptr; br.bitBuf = bitBuf; br.bitCount = bitCount;
+    return 1;
+}
+
+template <unsigned OutStride>
+__forceinline void fillDcBlock8x8(int16_t dcVal, uint8_t* out)
+{
+    const uint8_t v = uint8_t(std::clamp(((int(dcVal) + 4) >> 3) + 128, 0, 255));
+    const uint64_t fill = uint64_t(v) * 0x0101010101010101ull;
+    for (unsigned r = 0; r < 8u; ++r) {
+        std::memcpy(out + r * OutStride, &fill, 8);
+    }
+}
+
+template <unsigned OutStride>
+__forceinline void idct8x8StoreSse2(const int16_t* coeff, uint8_t* out)
+{
     __m128i r0 = _mm_load_si128(reinterpret_cast<const __m128i*>(coeff +  0));
     __m128i r1 = _mm_load_si128(reinterpret_cast<const __m128i*>(coeff +  8));
     __m128i r2 = _mm_load_si128(reinterpret_cast<const __m128i*>(coeff + 16));
@@ -651,7 +755,269 @@ __forceinline bool decodeBlock8x8(
         _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 6 * OutStride), p67);
         _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 7 * OutStride), _mm_srli_si128(p67, 8));
     }
+}
+
+// Decode one 8x8 block and emit 8x8 uint8 pixels into `out` with row stride `OutStride`.
+template <unsigned OutStride>
+__forceinline bool decodeBlock8x8(
+    BitReader& br,
+    const HuffTable& dcTable,
+    const HuffTable& acTable,
+    const QuantTable& quant,
+    int& dcPred,
+    uint8_t* out)
+{
+    alignas(16) int16_t coeff[64];
+    int16_t dcVal = 0;
+    const int kind = decodeEntropyBlock(br, dcTable, acTable, quant, dcPred, coeff, dcVal);
+    if (kind < 0) [[unlikely]] return false;
+    if (kind == 0) {
+        fillDcBlock8x8<OutStride>(dcVal, out);
+    } else {
+        idct8x8StoreSse2<OutStride>(coeff, out);
+    }
     return true;
+}
+
+// Runtime-dispatched AVX2 paired 8x8 IDCT (lower 128-bit lane = block A,
+// upper 128-bit lane = block B). Every operation runs in-lane with the exact
+// same constants/shifts as idct1d8 / transpose8x8_epi16, guaranteeing
+// bit-exact parity with SSE2. Only invoked inside noinline *Avx2 entry points
+// guarded by hasAvx2() and exited via ZeroUpperGuardAvx2.
+struct ZeroUpperGuardAvx2 {
+    __forceinline ~ZeroUpperGuardAvx2() { _mm256_zeroupper(); }
+};
+
+template <int Shift, bool Add128>
+__forceinline void idct1d8Avx2(
+    __m256i& r0, __m256i& r1, __m256i& r2, __m256i& r3,
+    __m256i& r4, __m256i& r5, __m256i& r6, __m256i& r7)
+{
+    const __m256i c04_p = _mm256_set1_epi32(packPair( 8192,  8192));
+    const __m256i c04_m = _mm256_set1_epi32(packPair( 8192, -8192));
+    const __m256i c26_a = _mm256_set1_epi32(packPair(10703,  4433));
+    const __m256i c26_b = _mm256_set1_epi32(packPair( 4433,-10703));
+
+    const __m256i c13_0 = _mm256_set1_epi32(packPair(11363,  9633));
+    const __m256i c57_0 = _mm256_set1_epi32(packPair( 6436,  2260));
+    const __m256i c13_1 = _mm256_set1_epi32(packPair( 9633, -2260));
+    const __m256i c57_1 = _mm256_set1_epi32(packPair(-11363,-6436));
+    const __m256i c13_2 = _mm256_set1_epi32(packPair( 6436,-11363));
+    const __m256i c57_2 = _mm256_set1_epi32(packPair( 2260,  9633));
+    const __m256i c13_3 = _mm256_set1_epi32(packPair( 2260, -6436));
+    const __m256i c57_3 = _mm256_set1_epi32(packPair( 9633,-11363));
+
+    const __m256i round = _mm256_set1_epi32((1 << (Shift - 1)) + (Add128 ? (128 << Shift) : 0));
+
+    const __m256i x04_lo = _mm256_unpacklo_epi16(r0, r4);
+    const __m256i x04_hi = _mm256_unpackhi_epi16(r0, r4);
+    const __m256i x26_lo = _mm256_unpacklo_epi16(r2, r6);
+    const __m256i x26_hi = _mm256_unpackhi_epi16(r2, r6);
+
+    const __m256i x13_lo = _mm256_unpacklo_epi16(r1, r3);
+    const __m256i x13_hi = _mm256_unpackhi_epi16(r1, r3);
+    const __m256i x57_lo = _mm256_unpacklo_epi16(r5, r7);
+    const __m256i x57_hi = _mm256_unpackhi_epi16(r5, r7);
+
+    const __m256i s0_lo = _mm256_add_epi32(_mm256_madd_epi16(x04_lo, c04_p), round);
+    const __m256i s1_lo = _mm256_add_epi32(_mm256_madd_epi16(x04_lo, c04_m), round);
+    const __m256i t3_lo = _mm256_madd_epi16(x26_lo, c26_a);
+    const __m256i t2_lo = _mm256_madd_epi16(x26_lo, c26_b);
+    const __m256i e0_lo = _mm256_add_epi32(s0_lo, t3_lo);
+    const __m256i e3_lo = _mm256_sub_epi32(s0_lo, t3_lo);
+    const __m256i e1_lo = _mm256_add_epi32(s1_lo, t2_lo);
+    const __m256i e2_lo = _mm256_sub_epi32(s1_lo, t2_lo);
+
+    const __m256i s0_hi = _mm256_add_epi32(_mm256_madd_epi16(x04_hi, c04_p), round);
+    const __m256i s1_hi = _mm256_add_epi32(_mm256_madd_epi16(x04_hi, c04_m), round);
+    const __m256i t3_hi = _mm256_madd_epi16(x26_hi, c26_a);
+    const __m256i t2_hi = _mm256_madd_epi16(x26_hi, c26_b);
+    const __m256i e0_hi = _mm256_add_epi32(s0_hi, t3_hi);
+    const __m256i e3_hi = _mm256_sub_epi32(s0_hi, t3_hi);
+    const __m256i e1_hi = _mm256_add_epi32(s1_hi, t2_hi);
+    const __m256i e2_hi = _mm256_sub_epi32(s1_hi, t2_hi);
+
+    const __m256i o0_lo = _mm256_add_epi32(_mm256_madd_epi16(x13_lo, c13_0), _mm256_madd_epi16(x57_lo, c57_0));
+    const __m256i o1_lo = _mm256_add_epi32(_mm256_madd_epi16(x13_lo, c13_1), _mm256_madd_epi16(x57_lo, c57_1));
+    const __m256i o2_lo = _mm256_add_epi32(_mm256_madd_epi16(x13_lo, c13_2), _mm256_madd_epi16(x57_lo, c57_2));
+    const __m256i o3_lo = _mm256_add_epi32(_mm256_madd_epi16(x13_lo, c13_3), _mm256_madd_epi16(x57_lo, c57_3));
+
+    const __m256i o0_hi = _mm256_add_epi32(_mm256_madd_epi16(x13_hi, c13_0), _mm256_madd_epi16(x57_hi, c57_0));
+    const __m256i o1_hi = _mm256_add_epi32(_mm256_madd_epi16(x13_hi, c13_1), _mm256_madd_epi16(x57_hi, c57_1));
+    const __m256i o2_hi = _mm256_add_epi32(_mm256_madd_epi16(x13_hi, c13_2), _mm256_madd_epi16(x57_hi, c57_2));
+    const __m256i o3_hi = _mm256_add_epi32(_mm256_madd_epi16(x13_hi, c13_3), _mm256_madd_epi16(x57_hi, c57_3));
+
+    r0 = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_add_epi32(e0_lo, o0_lo), Shift),
+                            _mm256_srai_epi32(_mm256_add_epi32(e0_hi, o0_hi), Shift));
+    r7 = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_sub_epi32(e0_lo, o0_lo), Shift),
+                            _mm256_srai_epi32(_mm256_sub_epi32(e0_hi, o0_hi), Shift));
+    r1 = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_add_epi32(e1_lo, o1_lo), Shift),
+                            _mm256_srai_epi32(_mm256_add_epi32(e1_hi, o1_hi), Shift));
+    r6 = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_sub_epi32(e1_lo, o1_lo), Shift),
+                            _mm256_srai_epi32(_mm256_sub_epi32(e1_hi, o1_hi), Shift));
+    r2 = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_add_epi32(e2_lo, o2_lo), Shift),
+                            _mm256_srai_epi32(_mm256_add_epi32(e2_hi, o2_hi), Shift));
+    r5 = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_sub_epi32(e2_lo, o2_lo), Shift),
+                            _mm256_srai_epi32(_mm256_sub_epi32(e2_hi, o2_hi), Shift));
+    r3 = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_add_epi32(e3_lo, o3_lo), Shift),
+                            _mm256_srai_epi32(_mm256_add_epi32(e3_hi, o3_hi), Shift));
+    r4 = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_sub_epi32(e3_lo, o3_lo), Shift),
+                            _mm256_srai_epi32(_mm256_sub_epi32(e3_hi, o3_hi), Shift));
+}
+
+__forceinline void transpose8x8Avx2(
+    __m256i& r0, __m256i& r1, __m256i& r2, __m256i& r3,
+    __m256i& r4, __m256i& r5, __m256i& r6, __m256i& r7)
+{
+    const __m256i t0 = _mm256_unpacklo_epi16(r0, r1);
+    const __m256i t1 = _mm256_unpackhi_epi16(r0, r1);
+    const __m256i t2 = _mm256_unpacklo_epi16(r2, r3);
+    const __m256i t3 = _mm256_unpackhi_epi16(r2, r3);
+    const __m256i t4 = _mm256_unpacklo_epi16(r4, r5);
+    const __m256i t5 = _mm256_unpackhi_epi16(r4, r5);
+    const __m256i t6 = _mm256_unpacklo_epi16(r6, r7);
+    const __m256i t7 = _mm256_unpackhi_epi16(r6, r7);
+
+    const __m256i s0 = _mm256_unpacklo_epi32(t0, t2);
+    const __m256i s1 = _mm256_unpackhi_epi32(t0, t2);
+    const __m256i s2 = _mm256_unpacklo_epi32(t1, t3);
+    const __m256i s3 = _mm256_unpackhi_epi32(t1, t3);
+    const __m256i s4 = _mm256_unpacklo_epi32(t4, t6);
+    const __m256i s5 = _mm256_unpackhi_epi32(t4, t6);
+    const __m256i s6 = _mm256_unpacklo_epi32(t5, t7);
+    const __m256i s7 = _mm256_unpackhi_epi32(t5, t7);
+
+    r0 = _mm256_unpacklo_epi64(s0, s4);
+    r1 = _mm256_unpackhi_epi64(s0, s4);
+    r2 = _mm256_unpacklo_epi64(s1, s5);
+    r3 = _mm256_unpackhi_epi64(s1, s5);
+    r4 = _mm256_unpacklo_epi64(s2, s6);
+    r5 = _mm256_unpackhi_epi64(s2, s6);
+    r6 = _mm256_unpacklo_epi64(s3, s7);
+    r7 = _mm256_unpackhi_epi64(s3, s7);
+}
+
+__forceinline void idctPair2dAvx2(
+    const int16_t* coeffA, const int16_t* coeffB,
+    __m256i& p01, __m256i& p23, __m256i& p45, __m256i& p67)
+{
+    const __m256i a01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(coeffA +  0));
+    const __m256i b01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(coeffB +  0));
+    const __m256i a23 = _mm256_load_si256(reinterpret_cast<const __m256i*>(coeffA + 16));
+    const __m256i b23 = _mm256_load_si256(reinterpret_cast<const __m256i*>(coeffB + 16));
+    const __m256i a45 = _mm256_load_si256(reinterpret_cast<const __m256i*>(coeffA + 32));
+    const __m256i b45 = _mm256_load_si256(reinterpret_cast<const __m256i*>(coeffB + 32));
+    const __m256i a67 = _mm256_load_si256(reinterpret_cast<const __m256i*>(coeffA + 48));
+    const __m256i b67 = _mm256_load_si256(reinterpret_cast<const __m256i*>(coeffB + 48));
+
+    __m256i r0 = _mm256_permute2x128_si256(a01, b01, 0x20);
+    __m256i r1 = _mm256_permute2x128_si256(a01, b01, 0x31);
+    __m256i r2 = _mm256_permute2x128_si256(a23, b23, 0x20);
+    __m256i r3 = _mm256_permute2x128_si256(a23, b23, 0x31);
+    __m256i r4 = _mm256_permute2x128_si256(a45, b45, 0x20);
+    __m256i r5 = _mm256_permute2x128_si256(a45, b45, 0x31);
+    __m256i r6 = _mm256_permute2x128_si256(a67, b67, 0x20);
+    __m256i r7 = _mm256_permute2x128_si256(a67, b67, 0x31);
+
+    idct1d8Avx2<11, false>(r0, r1, r2, r3, r4, r5, r6, r7);
+    transpose8x8Avx2(r0, r1, r2, r3, r4, r5, r6, r7);
+    idct1d8Avx2<18, true>(r0, r1, r2, r3, r4, r5, r6, r7);
+
+    p01 = _mm256_packus_epi16(r0, r1);
+    p23 = _mm256_packus_epi16(r2, r3);
+    p45 = _mm256_packus_epi16(r4, r5);
+    p67 = _mm256_packus_epi16(r6, r7);
+}
+
+__forceinline void storeLo128Avx2(uint8_t* dst, const __m256i v)
+{
+    const __m128i lo = _mm256_extracti128_si256(v, 0);
+    _mm_store_si128(reinterpret_cast<__m128i*>(dst), lo);
+}
+
+__forceinline void storeHi128Avx2(uint8_t* dst, const __m256i v)
+{
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    _mm_store_si128(reinterpret_cast<__m128i*>(dst), hi);
+}
+
+__forceinline void storeLumaRowPairAvx2(const __m256i p, uint8_t* row0)
+{
+    const __m256i q = _mm256_permute4x64_epi64(p, _MM_SHUFFLE(3, 1, 2, 0));
+    storeLo128Avx2(row0, q);
+    storeHi128Avx2(row0 + kStripWidth, q);
+}
+
+__forceinline void idctPairStoreLumaAvx2(const int16_t* coeffL, const int16_t* coeffR, uint8_t* dst)
+{
+    __m256i p01, p23, p45, p67;
+    idctPair2dAvx2(coeffL, coeffR, p01, p23, p45, p67);
+    storeLumaRowPairAvx2(p01, dst + 0 * kStripWidth);
+    storeLumaRowPairAvx2(p23, dst + 2 * kStripWidth);
+    storeLumaRowPairAvx2(p45, dst + 4 * kStripWidth);
+    storeLumaRowPairAvx2(p67, dst + 6 * kStripWidth);
+}
+
+__forceinline void idctPairPackChroma422Avx2(const int16_t* coeffU, const int16_t* coeffV, uint8_t* dstUV)
+{
+    __m256i p01, p23, p45, p67;
+    idctPair2dAvx2(coeffU, coeffV, p01, p23, p45, p67);
+    const __m256i avg01 = _mm256_avg_epu8(p01, _mm256_srli_si256(p01, 8));
+    const __m256i avg23 = _mm256_avg_epu8(p23, _mm256_srli_si256(p23, 8));
+    const __m256i avg45 = _mm256_avg_epu8(p45, _mm256_srli_si256(p45, 8));
+    const __m256i avg67 = _mm256_avg_epu8(p67, _mm256_srli_si256(p67, 8));
+    const __m256i u01 = _mm256_unpacklo_epi64(avg01, avg23); // [uA0 uA1 | vA0 vA1]
+    const __m256i v01 = _mm256_permute2x128_si256(u01, u01, 0x01);
+    const __m256i u23 = _mm256_unpacklo_epi64(avg45, avg67); // [uA2 uA3 | vA2 vA3]
+    const __m256i v23 = _mm256_permute2x128_si256(u23, u23, 0x01);
+    storeLo128Avx2(dstUV + 0 * kStripWidth, _mm256_unpacklo_epi8(u01, v01));
+    storeLo128Avx2(dstUV + 1 * kStripWidth, _mm256_unpackhi_epi8(u01, v01));
+    storeLo128Avx2(dstUV + 2 * kStripWidth, _mm256_unpacklo_epi8(u23, v23));
+    storeLo128Avx2(dstUV + 3 * kStripWidth, _mm256_unpackhi_epi8(u23, v23));
+}
+
+__forceinline void storeChromaRowPairAvx2(const __m256i p, uint8_t* row0)
+{
+    const __m256i v = _mm256_permute2x128_si256(p, p, 0x01);
+    storeLo128Avx2(row0, _mm256_unpacklo_epi8(p, v));
+    storeLo128Avx2(row0 + kStripWidth, _mm256_unpackhi_epi8(p, v));
+}
+
+__forceinline void idctPairPackChroma420Avx2(const int16_t* coeffU, const int16_t* coeffV, uint8_t* dstUV)
+{
+    __m256i p01, p23, p45, p67;
+    idctPair2dAvx2(coeffU, coeffV, p01, p23, p45, p67);
+    storeChromaRowPairAvx2(p01, dstUV + 0 * kStripWidth);
+    storeChromaRowPairAvx2(p23, dstUV + 2 * kStripWidth);
+    storeChromaRowPairAvx2(p45, dstUV + 4 * kStripWidth);
+    storeChromaRowPairAvx2(p67, dstUV + 6 * kStripWidth);
+}
+
+__forceinline bool decodeLumaPairAvx2(
+    BitReader& br, const HuffTable& dcY, const HuffTable& acY, const QuantTable& qY,
+    int& pred, int16_t* coeffA, int16_t* coeffB, int16_t* coeffDc, uint8_t* dst)
+{
+    int16_t dc0 = 0, dc1 = 0;
+    const int k0 = decodeEntropyBlock<true>(br, dcY, acY, qY, pred, coeffA, dc0);
+    if (k0 < 0) return false;
+    const int k1 = decodeEntropyBlock<true>(br, dcY, acY, qY, pred, coeffB, dc1);
+    if (k1 < 0) return false;
+    if ((k0 | k1) == 0) {
+        fillDcBlock8x8<kStripWidth>(dc0, dst);
+        fillDcBlock8x8<kStripWidth>(dc1, dst + 8u);
+    } else {
+        const int16_t* pA = coeffA;
+        const int16_t* pB = coeffB;
+        if (k0 == 0) { coeffDc[0] = dc0; pA = coeffDc; }
+        else if (k1 == 0) { coeffDc[0] = dc1; pB = coeffDc; }
+        idctPairStoreLumaAvx2(pA, pB, dst);
+    }
+    return true;
+}
+
+__forceinline uint8_t dcToPixel(int16_t dcVal)
+{
+    return uint8_t(std::clamp(((int(dcVal) + 4) >> 3) + 128, 0, 255));
 }
 
 struct ComponentInfo {
@@ -758,14 +1124,22 @@ __forceinline void sampleProxyForSpan(
     }
 }
 
+template <bool UseAvx2 = false>
 __forceinline void copyRowCoalesced(uint8_t* dst, const uint8_t* src, unsigned bytes)
 {
     unsigned i = 0;
-    for (; i + 16u <= bytes; i += 16u) {
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
-                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)));
+    if constexpr (UseAvx2) {
+        for (; i + 32u <= bytes; i += 32u) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        }
+    } else {
+        for (; i + 16u <= bytes; i += 16u) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                             _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)));
+        }
     }
-    if (bytes - i >= 8u) { uint64_t v; std::memcpy(&v, src + i, 8); std::memcpy(dst + i, &v, 8); i += 8u; }
+    while (bytes - i >= 8u) { uint64_t v; std::memcpy(&v, src + i, 8); std::memcpy(dst + i, &v, 8); i += 8u; }
     if (bytes - i >= 4u) { uint32_t v; std::memcpy(&v, src + i, 4); std::memcpy(dst + i, &v, 4); i += 4u; }
     if (bytes - i >= 2u) { uint16_t v; std::memcpy(&v, src + i, 2); std::memcpy(dst + i, &v, 2); i += 2u; }
     if (i < bytes) { dst[i] = src[i]; }
@@ -775,7 +1149,7 @@ __forceinline void copyRowCoalesced(uint8_t* dst, const uint8_t* src, unsigned b
 // one MCU row (4:2:2/4:4:4 = 8 Y + 4 UV rows; 4:2:0 = 16 Y + 8 UV rows).
 // Flushed sequentially row-by-row so write-combined upload buffers receive
 // full contiguous 64-byte bursts instead of strided per-MCU partial writes.
-template <unsigned McuW, unsigned McuH>
+template <unsigned McuW, unsigned McuH, bool UseAvx2 = false>
 struct StripWriter {
     static_assert(kStripWidth % McuW == 0);
     static constexpr unsigned kMcusPerStrip = kStripWidth / McuW;
@@ -798,7 +1172,7 @@ struct StripWriter {
         uint8_t* dstY = target.yPlane + ptrdiff_t(y0) * target.yStride + x0;
         const uint8_t* srcY = yBuf + size_t(x0 & (kStripWidth - 1u));
         for (unsigned r = 0; r < validH; ++r) {
-            copyRowCoalesced(dstY, srcY, validW);
+            copyRowCoalesced<UseAvx2>(dstY, srcY, validW);
             dstY += target.yStride;
             srcY += kStripWidth;
         }
@@ -807,7 +1181,7 @@ struct StripWriter {
         uint8_t* dstUV = target.uvPlane + ptrdiff_t(y0 / 2u) * target.uvStride + x0;
         const uint8_t* srcUV = uvBuf + size_t(x0 & (kStripWidth - 1u));
         for (unsigned r = 0; r < validChromaH; ++r) {
-            copyRowCoalesced(dstUV, srcUV, validW);
+            copyRowCoalesced<UseAvx2>(dstUV, srcUV, validW);
             dstUV += target.uvStride;
             srcUV += kStripWidth;
         }
@@ -860,12 +1234,15 @@ struct alignas(64) ChunkScanResult {
 #pragma warning(pop)
 #endif
 
+constexpr size_t kMaxSamplesPerChunk = 256;
+
 __forceinline bool recordMarkerAt(
     const uint8_t* data,
     size_t totalBytes,
     size_t scanStart,
     size_t p,
     uint32_t sampleMask,
+    uint32_t maxMarkers,
     ChunkScanResult& out,
     size_t& nextPos)
 {
@@ -883,6 +1260,10 @@ __forceinline bool recordMarkerAt(
     nextPos = p + 2;
     if (m == 0x00u) return true;
     if (m >= 0xD0u && m <= 0xD7u) {
+        if (out.count >= maxMarkers) {
+            out.invalid = true;
+            return false;
+        }
         const uint8_t mod = uint8_t(m - 0xD0u);
         if (out.count == 0u) {
             out.firstRstMod = mod;
@@ -891,7 +1272,7 @@ __forceinline bool recordMarkerAt(
             return false;
         }
         out.lastRstMod = mod;
-        if ((out.count & sampleMask) == 0u) {
+        if ((out.count & sampleMask) == 0u && out.samples.size() < kMaxSamplesPerChunk) {
             out.samples.push_back({ out.count, uint32_t(markerStart), uint32_t(nextPos) });
         }
         ++out.count;
@@ -915,6 +1296,7 @@ void scanMarkerChunkSse2(
     size_t rangeBegin,
     size_t rangeEnd,
     uint32_t sampleMask,
+    uint32_t maxMarkers,
     ChunkScanResult& out)
 {
     out.count = 0;
@@ -935,7 +1317,7 @@ void scanMarkerChunkSse2(
             const unsigned bit = unsigned(std::countr_zero(mask));
             mask &= mask - 1u;
             size_t nextPos = 0;
-            if (!recordMarkerAt(data, totalBytes, scanStart, base + bit, sampleMask, out, nextPos)) {
+            if (!recordMarkerAt(data, totalBytes, scanStart, base + bit, sampleMask, maxMarkers, out, nextPos)) {
                 return;
             }
         }
@@ -943,7 +1325,7 @@ void scanMarkerChunkSse2(
     while (i < rangeEnd) {
         if (data[i] != 0xFFu) { ++i; continue; }
         size_t nextPos = 0;
-        if (!recordMarkerAt(data, totalBytes, scanStart, i, sampleMask, out, nextPos)) {
+        if (!recordMarkerAt(data, totalBytes, scanStart, i, sampleMask, maxMarkers, out, nextPos)) {
             return;
         }
         i = nextPos;
@@ -960,6 +1342,7 @@ void scanMarkerChunkAvx2(
     size_t rangeBegin,
     size_t rangeEnd,
     uint32_t sampleMask,
+    uint32_t maxMarkers,
     ChunkScanResult& out)
 {
     out.count = 0;
@@ -980,7 +1363,7 @@ void scanMarkerChunkAvx2(
             const unsigned bit = unsigned(std::countr_zero(mask));
             mask &= mask - 1u;
             size_t nextPos = 0;
-            if (!recordMarkerAt(data, totalBytes, scanStart, base + bit, sampleMask, out, nextPos)) {
+            if (!recordMarkerAt(data, totalBytes, scanStart, base + bit, sampleMask, maxMarkers, out, nextPos)) {
                 _mm256_zeroupper();
                 return;
             }
@@ -990,7 +1373,7 @@ void scanMarkerChunkAvx2(
     while (i < rangeEnd) {
         if (data[i] != 0xFFu) { ++i; continue; }
         size_t nextPos = 0;
-        if (!recordMarkerAt(data, totalBytes, scanStart, i, sampleMask, out, nextPos)) {
+        if (!recordMarkerAt(data, totalBytes, scanStart, i, sampleMask, maxMarkers, out, nextPos)) {
             return;
         }
         i = nextPos;
@@ -1004,12 +1387,13 @@ void scanMarkerChunk(
     size_t rangeBegin,
     size_t rangeEnd,
     uint32_t sampleMask,
+    uint32_t maxMarkers,
     ChunkScanResult& out)
 {
     if (hasAvx2()) {
-        scanMarkerChunkAvx2(data, totalBytes, scanStart, rangeBegin, rangeEnd, sampleMask, out);
+        scanMarkerChunkAvx2(data, totalBytes, scanStart, rangeBegin, rangeEnd, sampleMask, maxMarkers, out);
     } else {
-        scanMarkerChunkSse2(data, totalBytes, scanStart, rangeBegin, rangeEnd, sampleMask, out);
+        scanMarkerChunkSse2(data, totalBytes, scanStart, rangeBegin, rangeEnd, sampleMask, maxMarkers, out);
     }
 }
 
@@ -1070,6 +1454,7 @@ struct FastMjpegDecoder::Impl {
         const FastMjpegTarget* target = nullptr;
         unsigned activeWorkers = 1;
         uint32_t sampleMask = 0;
+        uint32_t maxMarkers = 0;
         bool parallelScan = false;
         bool scanValid = false;
         std::atomic<bool> failed{false};
@@ -1104,21 +1489,29 @@ struct FastMjpegDecoder::Impl {
             ? autoThreads
             : std::clamp(requestedThreads, 1u, 16u);
         scanChunks.resize(workerCount);
-        mergedSamples.reserve(256);
+        for (auto& chunk : scanChunks) chunk.samples.reserve(kMaxSamplesPerChunk);
+        mergedSamples.reserve(kMaxSamplesPerChunk * workerCount);
         if (workerCount > 1) {
             workers.reserve(workerCount - 1);
-            for (unsigned id = 1; id < workerCount; ++id) {
-                workers.emplace_back([this, id] { workerMain(id); });
+            try {
+                for (unsigned id = 1; id < workerCount; ++id) {
+                    workers.emplace_back([this, id] { workerMain(id); });
+                }
+            } catch (...) {
+                shutdownWorkers();
+                throw;
             }
         }
     }
 
-    ~Impl()
+    void shutdownWorkers() noexcept
     {
         if (!workers.empty()) {
             stopping.store(true, std::memory_order_release);
             ++dispatchEpoch;
-            for (unsigned id = 1; id < workerCount; ++id) {
+            scanReadyEpoch.store(dispatchEpoch, std::memory_order_seq_cst);
+            scanReadyEpoch.notify_all();
+            for (unsigned id = 1; id <= workers.size(); ++id) {
                 auto& slot = wakeSlots[id];
                 slot.wakeEpoch.store(dispatchEpoch, std::memory_order_release);
                 slot.wakeEpoch.notify_one();
@@ -1126,32 +1519,44 @@ struct FastMjpegDecoder::Impl {
             for (auto& t : workers) {
                 if (t.joinable()) t.join();
             }
+            workers.clear();
         }
     }
 
-    void runScanChunk(unsigned workerIndex)
+    ~Impl()
     {
-        const size_t scanStart = job.hdr->scanStart;
-        const size_t scanLen = job.bytes > scanStart ? (job.bytes - scanStart) : 0;
-        const size_t b0 = scanStart + (scanLen * workerIndex) / job.activeWorkers;
-        const size_t b1 = scanStart + (scanLen * (workerIndex + 1)) / job.activeWorkers;
-        scanMarkerChunk(job.data, job.bytes, scanStart, b0, b1, job.sampleMask, scanChunks[workerIndex]);
+        shutdownWorkers();
     }
 
-    void waitForScanReady(uint64_t seenEpoch)
+    void runScanChunk(unsigned workerIndex) noexcept
+    {
+        const size_t scanStart = job.hdr->scanStart;
+        const uint64_t scanLen = job.bytes > scanStart ? uint64_t(job.bytes - scanStart) : 0ull;
+        const size_t b0 = scanStart + size_t((scanLen * workerIndex) / job.activeWorkers);
+        const size_t b1 = scanStart + size_t((scanLen * (workerIndex + 1u)) / job.activeWorkers);
+        try {
+            scanMarkerChunk(job.data, job.bytes, scanStart, b0, b1, job.sampleMask, job.maxMarkers, scanChunks[workerIndex]);
+        } catch (...) {
+            scanChunks[workerIndex].invalid = true;
+        }
+    }
+
+    void waitForScanReady(uint64_t seenEpoch) noexcept
     {
         for (int s = 0; s < kBarrierSpinIters; ++s) {
-            if (scanReadyEpoch.load(std::memory_order_acquire) == seenEpoch) return;
+            if (scanReadyEpoch.load(std::memory_order_acquire) == seenEpoch ||
+                stopping.load(std::memory_order_acquire)) return;
             _mm_pause();
         }
         for (int y = 0; y < kBarrierYieldIters; ++y) {
-            if (scanReadyEpoch.load(std::memory_order_acquire) == seenEpoch) return;
+            if (scanReadyEpoch.load(std::memory_order_acquire) == seenEpoch ||
+                stopping.load(std::memory_order_acquire)) return;
             std::this_thread::yield();
         }
         scanReadyWaiters.fetch_add(1, std::memory_order_seq_cst);
         for (;;) {
             const uint64_t cur = scanReadyEpoch.load(std::memory_order_seq_cst);
-            if (cur == seenEpoch) break;
+            if (cur == seenEpoch || stopping.load(std::memory_order_acquire)) break;
             scanReadyEpoch.wait(cur, std::memory_order_acquire);
         }
         scanReadyWaiters.fetch_sub(1, std::memory_order_relaxed);
@@ -1185,15 +1590,17 @@ struct FastMjpegDecoder::Impl {
     }
 
     bool finalizeScanAndSlice(size_t scanStart, size_t totalBytes, unsigned activeChunks,
-        unsigned expectedIntervals, unsigned usedWorkers)
+        unsigned expectedIntervals, unsigned usedWorkers) noexcept
     {
         mergedSamples.clear();
+        const unsigned expectedMarkers = expectedIntervals - 1u;
         unsigned totalMarkers = 0;
         uint32_t frameEoiPos = uint32_t(totalBytes);
         for (unsigned c = 0; c < activeChunks; ++c) {
             const auto& chunk = scanChunks[c];
             if (chunk.invalid) return false;
             if (chunk.count > 0u) {
+                if (chunk.count > expectedMarkers - totalMarkers) return false;
                 if (chunk.firstRstMod != (totalMarkers & 7u)) return false;
                 const unsigned lastIdx = totalMarkers + chunk.count - 1u;
                 if (chunk.lastRstMod != (lastIdx & 7u)) return false;
@@ -1207,7 +1614,7 @@ struct FastMjpegDecoder::Impl {
                 break; // ignore anything after EOI
             }
         }
-        if (totalMarkers != expectedIntervals - 1u) return false;
+        if (totalMarkers != expectedMarkers) return false;
 
         // Partition by compressed byte position so sparse/dense regions stay balanced.
         slices[0] = { 0u, uint32_t(scanStart), uint32_t(scanStart) };
@@ -1256,7 +1663,7 @@ struct FastMjpegDecoder::Impl {
             if (pos >= bytes) return false;
             const uint8_t marker = data[pos++];
 
-            if (marker == 0xD9u) return false;
+            if (marker == 0xD9u || marker == 0x00u || marker == 0xD8u) return false;
             if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD7u)) continue;
 
             if (pos + 2 > bytes) return false;
@@ -1273,7 +1680,10 @@ struct FastMjpegDecoder::Impl {
                     const uint8_t pq = pqTq >> 4;
                     const uint8_t tq = pqTq & 0x0Fu;
                     if (pq != 0 || tq >= 4 || off + 64 > segPayload) return false;
-                    for (int i = 0; i < 64; ++i) staged.quant[tq].zigzag[i] = int16_t(seg[off + i]);
+                    for (int i = 0; i < 64; ++i) {
+                        if (seg[off + i] == 0) return false;
+                        staged.quant[tq].zigzag[i] = int16_t(seg[off + i]);
+                    }
                     staged.quant[tq].valid = true;
                     staged.hasQuant[tq] = true;
                     off += 64;
@@ -1317,6 +1727,11 @@ struct FastMjpegDecoder::Impl {
                     hdr.comp[c].vSamp = seg[7 + c * 3] & 0x0Fu;
                     hdr.comp[c].qSel = seg[8 + c * 3];
                     if (hdr.comp[c].qSel >= 4) return false;
+                }
+                if (hdr.comp[0].id == hdr.comp[1].id ||
+                    hdr.comp[0].id == hdr.comp[2].id ||
+                    hdr.comp[1].id == hdr.comp[2].id) {
+                    return false;
                 }
                 if (hdr.comp[0].hSamp == 2 && hdr.comp[0].vSamp == 1 &&
                     hdr.comp[1].hSamp == 1 && hdr.comp[1].vSamp == 1 &&
@@ -1509,6 +1924,87 @@ struct FastMjpegDecoder::Impl {
         return true;
     }
 
+    template <unsigned Subsampling>
+    #if defined(_MSC_VER)
+    __declspec(noinline)
+    #endif
+    bool decodeIntervalRangeAvx2(
+        const uint8_t* data,
+        const FrameHeader& hdr,
+        const FastMjpegTarget& target,
+        uint32_t ivBegin,
+        uint32_t ivEnd,
+        uint32_t startOff,
+        uint32_t endOff,
+        bool checkTrailingMarkers) const
+    {
+        ZeroUpperGuardAvx2 zu;
+        const HuffTable& dcY = dcHuff[hdr.comp[0].dcSel];
+        const HuffTable& acY = acHuff[hdr.comp[0].acSel];
+        const QuantTable& qY = quant[hdr.comp[0].qSel];
+        const HuffTable& dcU = dcHuff[hdr.comp[1].dcSel];
+        const HuffTable& acU = acHuff[hdr.comp[1].acSel];
+        const QuantTable& qU = quant[hdr.comp[1].qSel];
+        const HuffTable& dcV = dcHuff[hdr.comp[2].dcSel];
+        const HuffTable& acV = acHuff[hdr.comp[2].acSel];
+        const QuantTable& qV = quant[hdr.comp[2].qSel];
+
+        constexpr unsigned kMcuW = 16u;
+        constexpr unsigned kMcuH = (Subsampling == 420u) ? 16u : 8u;
+        StripWriter<kMcuW, kMcuH, true> strip;
+        alignas(32) int16_t coeffA[64], coeffB[64];
+        alignas(32) int16_t coeffDc[64] = {};
+
+        BitReader br(data + startOff, data + endOff);
+        unsigned mcuIdx = ivBegin * hdr.dri;
+        unsigned mcuRow = mcuIdx / hdr.mcuCols;
+        unsigned mcuCol = mcuIdx - mcuRow * hdr.mcuCols;
+
+        for (uint32_t iv = ivBegin; iv < ivEnd; ++iv) {
+            int predY = 0, predU = 0, predV = 0;
+            const unsigned mcuStop = std::min(hdr.totalMcus, mcuIdx + hdr.dri);
+            for (; mcuIdx < mcuStop; ++mcuIdx) {
+                const unsigned lx = strip.beginMcu(mcuCol, mcuRow, target, proxyLookup);
+                if (!decodeLumaPairAvx2(br, dcY, acY, qY, predY, coeffA, coeffB, coeffDc, strip.yBuf + lx)) return false;
+                if constexpr (Subsampling == 420u) {
+                    if (!decodeLumaPairAvx2(br, dcY, acY, qY, predY, coeffA, coeffB, coeffDc, strip.yBuf + 8u * kStripWidth + lx)) return false;
+                }
+                int16_t dcU0 = 0, dcV0 = 0;
+                const int ku = decodeEntropyBlock<true>(br, dcU, acU, qU, predU, coeffA, dcU0);
+                if (ku < 0) return false;
+                const int kv = decodeEntropyBlock<true>(br, dcV, acV, qV, predV, coeffB, dcV0);
+                if (kv < 0) return false;
+                if ((ku | kv) == 0) {
+                    const uint16_t pair = uint16_t(dcToPixel(dcU0) | (uint16_t(dcToPixel(dcV0)) << 8));
+                    const uint64_t fill = uint64_t(pair) * 0x0001000100010001ull;
+                    constexpr unsigned kRows = (Subsampling == 420u) ? 8u : 4u;
+                    uint8_t* dstUV = strip.uvBuf + lx;
+                    for (unsigned r = 0; r < kRows; ++r) {
+                        std::memcpy(dstUV + r * kStripWidth, &fill, 8);
+                        std::memcpy(dstUV + r * kStripWidth + 8u, &fill, 8);
+                    }
+                } else {
+                    const int16_t* pU = coeffA;
+                    const int16_t* pV = coeffB;
+                    if (ku == 0) { coeffDc[0] = dcU0; pU = coeffDc; }
+                    else if (kv == 0) { coeffDc[0] = dcV0; pV = coeffDc; }
+                    if constexpr (Subsampling == 422u) {
+                        idctPairPackChroma422Avx2(pU, pV, strip.uvBuf + lx);
+                    } else {
+                        idctPairPackChroma420Avx2(pU, pV, strip.uvBuf + lx);
+                    }
+                }
+                if (++mcuCol == hdr.mcuCols) { mcuCol = 0; ++mcuRow; }
+            }
+            if (iv + 1u < ivEnd) {
+                if (!br.consumeRestartMarker(uint8_t(iv & 7u))) return false;
+            }
+        }
+        if (checkTrailingMarkers && !br.verifyNoExtraMarkersBeforeEoi()) return false;
+        strip.flush(target, proxyLookup);
+        return true;
+    }
+
     bool decodeIntervalRange(
         const uint8_t* data,
         const FrameHeader& hdr,
@@ -1521,9 +2017,15 @@ struct FastMjpegDecoder::Impl {
     {
         if (ivBegin >= ivEnd) return true;
         if (hdr.subsampling == 422u) {
+            if (hasAvx2()) {
+                return decodeIntervalRangeAvx2<422u>(data, hdr, target, ivBegin, ivEnd, startOff, endOff, checkTrailingMarkers);
+            }
             return decodeIntervalRangeTyped<422u>(data, hdr, target, ivBegin, ivEnd, startOff, endOff, checkTrailingMarkers);
         }
         if (hdr.subsampling == 420u) {
+            if (hasAvx2()) {
+                return decodeIntervalRangeAvx2<420u>(data, hdr, target, ivBegin, ivEnd, startOff, endOff, checkTrailingMarkers);
+            }
             return decodeIntervalRangeTyped<420u>(data, hdr, target, ivBegin, ivEnd, startOff, endOff, checkTrailingMarkers);
         }
         return decodeIntervalRangeTyped<444u>(data, hdr, target, ivBegin, ivEnd, startOff, endOff, checkTrailingMarkers);
@@ -1595,11 +2097,82 @@ struct FastMjpegDecoder::Impl {
         return true;
     }
 
+    template <unsigned Subsampling>
+    #if defined(_MSC_VER)
+    __declspec(noinline)
+    #endif
+    bool decodeSerialNoDriAvx2(const uint8_t* data, size_t bytes, const FrameHeader& hdr,
+        const FastMjpegTarget& target) const
+    {
+        ZeroUpperGuardAvx2 zu;
+        const HuffTable& dcY = dcHuff[hdr.comp[0].dcSel];
+        const HuffTable& acY = acHuff[hdr.comp[0].acSel];
+        const QuantTable& qY = quant[hdr.comp[0].qSel];
+        const HuffTable& dcU = dcHuff[hdr.comp[1].dcSel];
+        const HuffTable& acU = acHuff[hdr.comp[1].acSel];
+        const QuantTable& qU = quant[hdr.comp[1].qSel];
+        const HuffTable& dcV = dcHuff[hdr.comp[2].dcSel];
+        const HuffTable& acV = acHuff[hdr.comp[2].acSel];
+        const QuantTable& qV = quant[hdr.comp[2].qSel];
+
+        constexpr unsigned kMcuW = 16u;
+        constexpr unsigned kMcuH = (Subsampling == 420u) ? 16u : 8u;
+        StripWriter<kMcuW, kMcuH, true> strip;
+        alignas(32) int16_t coeffA[64], coeffB[64];
+        alignas(32) int16_t coeffDc[64] = {};
+
+        BitReader br(data + hdr.scanStart, data + bytes);
+        int predY = 0, predU = 0, predV = 0;
+
+        for (unsigned mcuRow = 0; mcuRow < hdr.mcuRows; ++mcuRow) {
+            for (unsigned mcuCol = 0; mcuCol < hdr.mcuCols; ++mcuCol) {
+                const unsigned lx = strip.beginMcu(mcuCol, mcuRow, target, proxyLookup);
+                if (!decodeLumaPairAvx2(br, dcY, acY, qY, predY, coeffA, coeffB, coeffDc, strip.yBuf + lx)) return false;
+                if constexpr (Subsampling == 420u) {
+                    if (!decodeLumaPairAvx2(br, dcY, acY, qY, predY, coeffA, coeffB, coeffDc, strip.yBuf + 8u * kStripWidth + lx)) return false;
+                }
+                int16_t dcU0 = 0, dcV0 = 0;
+                const int ku = decodeEntropyBlock<true>(br, dcU, acU, qU, predU, coeffA, dcU0);
+                if (ku < 0) return false;
+                const int kv = decodeEntropyBlock<true>(br, dcV, acV, qV, predV, coeffB, dcV0);
+                if (kv < 0) return false;
+                if ((ku | kv) == 0) {
+                    const uint16_t pair = uint16_t(dcToPixel(dcU0) | (uint16_t(dcToPixel(dcV0)) << 8));
+                    const uint64_t fill = uint64_t(pair) * 0x0001000100010001ull;
+                    constexpr unsigned kRows = (Subsampling == 420u) ? 8u : 4u;
+                    uint8_t* dstUV = strip.uvBuf + lx;
+                    for (unsigned r = 0; r < kRows; ++r) {
+                        std::memcpy(dstUV + r * kStripWidth, &fill, 8);
+                        std::memcpy(dstUV + r * kStripWidth + 8u, &fill, 8);
+                    }
+                } else {
+                    const int16_t* pU = coeffA;
+                    const int16_t* pV = coeffB;
+                    if (ku == 0) { coeffDc[0] = dcU0; pU = coeffDc; }
+                    else if (kv == 0) { coeffDc[0] = dcV0; pV = coeffDc; }
+                    if constexpr (Subsampling == 422u) {
+                        idctPairPackChroma422Avx2(pU, pV, strip.uvBuf + lx);
+                    } else {
+                        idctPairPackChroma420Avx2(pU, pV, strip.uvBuf + lx);
+                    }
+                }
+            }
+        }
+        strip.flush(target, proxyLookup);
+        return true;
+    }
+
     bool decodeSerialNoDri(const uint8_t* data, size_t bytes, const FrameHeader& hdr,
         const FastMjpegTarget& target) const
     {
-        if (hdr.subsampling == 422u) return decodeSerialNoDriTyped<422u>(data, bytes, hdr, target);
-        if (hdr.subsampling == 420u) return decodeSerialNoDriTyped<420u>(data, bytes, hdr, target);
+        if (hdr.subsampling == 422u) {
+            if (hasAvx2()) return decodeSerialNoDriAvx2<422u>(data, bytes, hdr, target);
+            return decodeSerialNoDriTyped<422u>(data, bytes, hdr, target);
+        }
+        if (hdr.subsampling == 420u) {
+            if (hasAvx2()) return decodeSerialNoDriAvx2<420u>(data, bytes, hdr, target);
+            return decodeSerialNoDriTyped<420u>(data, bytes, hdr, target);
+        }
         return decodeSerialNoDriTyped<444u>(data, bytes, hdr, target);
     }
 
@@ -1624,7 +2197,11 @@ struct FastMjpegDecoder::Impl {
 
     bool decode(const uint8_t* data, size_t bytes, const FastMjpegTarget& target, FastMjpegFrameInfo* infoOut)
     {
-        if (!target.yPlane || !target.uvPlane || target.yStride < int(target.width) || target.uvStride < int(target.width) ||
+        if (!target.yPlane || !target.uvPlane ||
+            target.width < 2u || target.height < 2u ||
+            target.width > 65535u || target.height > 65535u ||
+            target.yStride < 0 || target.uvStride < 0 ||
+            unsigned(target.yStride) < target.width || unsigned(target.uvStride) < target.width ||
             bytes > UINT32_MAX) {
             return false;
         }
@@ -1653,12 +2230,14 @@ struct FastMjpegDecoder::Impl {
                 const size_t scanLen = bytes > hdr.scanStart ? (bytes - hdr.scanStart) : 0;
                 const bool parallelScan = scanLen >= kParallelScanMinBytes;
 
+                const uint32_t maxMarkers = totalIntervals - 1u;
                 job.data = data;
                 job.bytes = bytes;
                 job.hdr = &hdr;
                 job.target = &target;
                 job.activeWorkers = usedWorkers;
                 job.sampleMask = sampleMask;
+                job.maxMarkers = maxMarkers;
                 job.parallelScan = parallelScan;
                 job.failed.store(false, std::memory_order_relaxed);
 
@@ -1711,7 +2290,7 @@ struct FastMjpegDecoder::Impl {
                     ok = job.scanValid && !job.failed.load(std::memory_order_relaxed);
                 } else {
                     // Single-thread scan avoids a second barrier on small payloads.
-                    scanMarkerChunk(data, bytes, hdr.scanStart, hdr.scanStart, bytes, sampleMask, scanChunks[0]);
+                    scanMarkerChunk(data, bytes, hdr.scanStart, hdr.scanStart, bytes, sampleMask, maxMarkers, scanChunks[0]);
                     if (!finalizeScanAndSlice(hdr.scanStart, bytes, 1u, totalIntervals, usedWorkers)) {
                         return false;
                     }

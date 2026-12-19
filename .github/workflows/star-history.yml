@@ -12,9 +12,14 @@ on:
 # Nothing by default; only the one job that commits the chart may write.
 permissions: {}
 
+concurrency:
+  group: star-history-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   star-history:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -40,4 +45,9 @@ jobs:
           git add assets/star-history.svg
           if git diff --staged --quiet; then exit 0; fi
           git commit -m "chore: update star history chart [skip ci]"
-          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth_header}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="${auth_header}" \
+            git push origin "HEAD:${GITHUB_REF_NAME}"

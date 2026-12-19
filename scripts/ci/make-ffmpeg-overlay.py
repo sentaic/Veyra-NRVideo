@@ -21,6 +21,8 @@ FFMPEG_VERSION = '9.0.2'
 FFMPEG_SHA512 = '21bf3fbcdfd2f41ea6edeab40433fecfe362b09ecaa177a652471b54f9357011b4f74dab18245ab1c26f1a473b94205490baecb42289afd2effd603cd0b22b59'
 ANCHOR = '        0052-fix-disable-unstable-swscale-link.patch\n'
 
+if len(sys.argv) != 4:
+    sys.exit(__doc__.strip())
 vcpkg, veyra, overlay = (Path(a) for a in sys.argv[1:4])
 port = vcpkg / 'ports' / 'ffmpeg'
 manifest = (port / 'vcpkg.json').read_text(encoding='utf-8')

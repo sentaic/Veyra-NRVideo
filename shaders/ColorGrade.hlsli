@@ -82,14 +82,14 @@ float3 ColorGradePqEncode(float3 lin)
 {
     const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
-    const float3 p = pow(max(lin, 0.0), m1);
+    const float3 p = pow(saturate(lin), m1);
     return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
 }
 float3 ColorGradePqDecode(float3 signal)
 {
     const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
-    const float3 p = pow(max(signal, 0.0), 1.0 / m2);
+    const float3 p = pow(saturate(signal), 1.0 / m2);
     return pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-6), 1.0 / m1);
 }
 float3 RgbToHsv(float3 c)
@@ -237,12 +237,13 @@ float3 ColorGradeApply(float3 lin, ColorGradeParams p)
         const float3 safe = max(rgb, 0.0);
         float3 lutInput;
         if (lutInputSpace == 1) lutInput = ColorGradeSrgbEncode(min(safe, 1.0));
-        else if (lutInputSpace == 2) lutInput = ColorGradePqEncode(safe);
+        // Normalise from BT.2408 diffuse white (1.0 = 203 nits) to ST.2084 PQ (1.0 = 10000 nits).
+        else if (lutInputSpace == 2) lutInput = ColorGradePqEncode(safe * (203.0 / 10000.0));
         else lutInput = saturate(ColorGradeEncodeLog(safe));
         const float3 lutOutput = ColorGradeLutSample(lutInput);
         float3 decoded;
         if (lutInputSpace == 1) decoded = ColorGradeSrgbDecode(lutOutput);
-        else if (lutInputSpace == 2) decoded = ColorGradePqDecode(lutOutput);
+        else if (lutInputSpace == 2) decoded = ColorGradePqDecode(lutOutput) * (10000.0 / 203.0);
         else decoded = ColorGradeDecodeLog(lutOutput);
         rgb = lerp(rgb, decoded, saturate(lutStrength));
     }

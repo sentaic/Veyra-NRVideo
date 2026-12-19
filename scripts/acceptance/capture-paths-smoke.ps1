@@ -1,4 +1,4 @@
-# Real-card acceptance for the capture ingress. Regression guard for the
+﻿# Real-card acceptance for the capture ingress. Regression guard for the
 # 1.3.2beta native-path bug: the compressed path and the uncompressed path are
 # separate code paths, so BOTH must be exercised after any capture change.
 #

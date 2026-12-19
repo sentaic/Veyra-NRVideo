@@ -9,13 +9,15 @@ cbuffer Constants : register(b0) {
 // reserved.x = HDR/PQ target, reserved.y = output dither step in coded units
 // (asfloat), so the colour grade's quantisation error becomes noise instead of
 // banding. 0 keeps the exact legacy behaviour for every ungraded path.
-float3 convert(float3 c) {
+float3 convert(float3 c, float dither) {
     if(reserved.x){
         float y=dot(c,float3(.2627,.6780,.0593));
-        return round(float3(64+876*y,512+896*(c.b-y)/1.8814,512+896*(c.r-y)/1.4746))*64.0/65535.0;
+        // Dither before 10-bit rounding so P010's low 6 padding bits stay zero.
+        float3 code=float3(64+876*y,512+896*(c.b-y)/1.8814,512+896*(c.r-y)/1.4746)+dither*1023.0;
+        return round(clamp(code,0.0,1023.0))*64.0/65535.0;
     }
     float y=dot(c,float3(0.2126,0.7152,0.0722));
-    return float3((16+219*y)/255.0, (128+224*(c.b-y)/1.8556)/255.0, (128+224*(c.r-y)/1.5748)/255.0);
+    return float3((16+219*y)/255.0, (128+224*(c.b-y)/1.8556)/255.0, (128+224*(c.r-y)/1.5748)/255.0)+dither;
 }
 float3 inputColor(uint2 p){float3 c=rgb[p].rgb;return reserved.x==1?HdrEncodePq(c):saturate(c);}
 [numthreads(16,16,1)]
@@ -27,11 +29,11 @@ void main(uint3 id:SV_DispatchThreadID){
     const uint2 pixel = min(id.xy, last);
     const float ditherStep=asfloat(reserved.y);
     const float3 color = inputColor(pixel);
-    yPlane[id.xy]=convert(color).x+OutputDither(pixel,ditherStep);
+    yPlane[id.xy]=convert(color,OutputDither(pixel,ditherStep)).x;
     if((id.x&1)==0&&(id.y&1)==0){
         const float3 c = (color + inputColor(min(pixel + uint2(1,0), last)) +
             inputColor(min(pixel + uint2(0,1), last)) +
             inputColor(min(pixel + uint2(1,1), last))) * 0.25;
-        uvPlane[id.xy/2]=convert(saturate(c)).yz+OutputDither(id.xy/2,ditherStep);
+        uvPlane[id.xy/2]=convert(saturate(c),OutputDither(id.xy/2,ditherStep)).yz;
     }
 }

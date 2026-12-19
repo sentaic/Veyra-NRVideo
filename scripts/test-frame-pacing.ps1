@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Build='E:/项目/Veyra/build/frame-pacing-20260918',
     [string]$Media='E:/项目/Veyra/tests/1.4.2beta/visible-scene.mkv',

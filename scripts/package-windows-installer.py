@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -14,7 +13,7 @@ from PIL import Image, ImageOps
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACTS = Path("E:/项目/Veyra")
+ARTIFACTS = Path(os.environ.get("VEYRA_ARTIFACTS_ROOT") or "E:/项目/Veyra")
 
 
 def load_packaging_module(name, filename):
@@ -30,7 +29,7 @@ qml = load_packaging_module("qml_package", "package-qml-release.py")
 
 def read_stage(stage, build, local_test):
     metadata_path = stage / "package-manifest.json"
-    metadata = json.loads(metadata_path.read_bytes())
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8-sig"))
     version = portable.canonical_version(metadata["version"])
     flavor = metadata["gpuPackage"]
     if flavor not in portable.FLAVORS:
@@ -60,7 +59,7 @@ def read_stage(stage, build, local_test):
         raise ValueError("Required files missing: " + ", ".join(sorted(missing)))
     if portable.digest(payload[portable.PLAYER]) != portable.digest(build / portable.PLAYER):
         raise ValueError("Use the stage, launcher and worker from the same product build")
-    trust = json.loads((build / "portable-update-trust.json").read_bytes())
+    trust = json.loads((build / "portable-update-trust.json").read_text(encoding="utf-8-sig"))
     if trust["testBuild"] or (trust["publicKey"] and not re.fullmatch(r"[0-9a-f]{64}", trust["publicKey"])):
         raise ValueError("Expected production update configuration, without a loopback test server")
     qml.check_models(stage)

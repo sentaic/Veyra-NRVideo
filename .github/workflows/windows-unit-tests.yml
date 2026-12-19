@@ -13,9 +13,18 @@ on:
       - 'CMakePresets.json'
       - 'cmake/VeyraShaders.cmake'
       - 'src/source/FastMjpegDecoder.*'
+      - 'src/Ac3CarrierIntegrity.h'
+      - 'src/base/**'
+      - 'src/core/**'
+      - 'src/diagnostics/**'
+      - 'src/parity/**'
       - 'include/veyra/source/FastMjpegDecoder.h'
-      - 'tests/unit/FastMjpegDecoderTests.cpp'
+      - 'include/veyra/gfx/EdidPeak.h'
+      - 'tests/**'
       - 'shaders/YuvToLinearRgb.hlsl'
+      - 'shaders/ColorGrade.hlsli'
+      - 'shaders/HdrColor.hlsli'
+      - 'shaders/HdrToSdr.hlsli'
   pull_request:
     paths:
       - '.github/workflows/windows-unit-tests.yml'
@@ -23,9 +32,18 @@ on:
       - 'CMakePresets.json'
       - 'cmake/VeyraShaders.cmake'
       - 'src/source/FastMjpegDecoder.*'
+      - 'src/Ac3CarrierIntegrity.h'
+      - 'src/base/**'
+      - 'src/core/**'
+      - 'src/diagnostics/**'
+      - 'src/parity/**'
       - 'include/veyra/source/FastMjpegDecoder.h'
-      - 'tests/unit/FastMjpegDecoderTests.cpp'
+      - 'include/veyra/gfx/EdidPeak.h'
+      - 'tests/**'
       - 'shaders/YuvToLinearRgb.hlsl'
+      - 'shaders/ColorGrade.hlsli'
+      - 'shaders/HdrColor.hlsli'
+      - 'shaders/HdrToSdr.hlsli'
 
 permissions:
   contents: read
@@ -59,12 +77,7 @@ jobs:
       - name: Build standalone unit tests and YuvToLinearRgb shaders
         run: |
           cmake --build out/build/x64-release --parallel --target `
-            veyra_fast_mjpeg_tests `
-            veyra_logger_tests `
-            veyra_vrr_profile_tests `
-            veyra_live_timing_tests `
-            veyra_capture_auto_adapt_tests `
-            veyra_hdmi_bitstream_tests `
+            veyra_standalone_cpu_tests `
             veyra_shader_yuv_to_rgb `
             veyra_shader_p210_input
 

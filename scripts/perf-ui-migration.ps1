@@ -1,4 +1,4 @@
-# Performance / latency baseline for the shared legacy engine path. The old
+﻿# Performance / latency baseline for the shared legacy engine path. The old
 # command-line switches below are not implemented by the QML executable.
 # Callers must name the executable and UI contract explicitly; a staging folder
 # containing both front ends is otherwise ambiguous.

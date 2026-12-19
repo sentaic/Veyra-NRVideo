@@ -54,11 +54,6 @@ double signedCbrt(double x)
     return std::copysign(std::cbrt(std::fabs(x)), x);
 }
 
-double clampd(double x, double lo, double hi)
-{
-    return x < lo ? lo : (x > hi ? hi : x);
-}
-
 } // namespace
 
 double srgbEncode(double c)
@@ -93,8 +88,10 @@ RgbF encodeProxyLinear(const RgbF& original, const ParitySettings& settings)
 Rgba8 encodeProxy(const RgbF& original, double alpha, const ParitySettings& settings)
 {
     const RgbF encoded = encodeProxyLinear(original, settings);
-    const auto quantize = [](double c) {
-        return static_cast<uint8_t>(clampd(std::lround(c * 255.0), 0.0, 255.0));
+    const auto quantize = [](double c) -> uint8_t {
+        if (!(c > 0.0)) return 0;
+        if (c >= 1.0) return 255;
+        return static_cast<uint8_t>(std::lround(c * 255.0));
     };
     return { quantize(encoded.r), quantize(encoded.g), quantize(encoded.b), quantize(alpha) };
 }

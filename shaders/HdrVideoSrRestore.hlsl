@@ -25,7 +25,7 @@ float3 Decode(float3 c){return select(c<=.04045,c/12.92,pow((c+.055)/1.055,2.4))
         int2 p=clamp(q+int2(x,y),int2(0,0),last);
         float weight=(x?f.x:1-f.x)*(y?f.y:1-f.y);
         base+=(coded?HdrEncodePq(hdrBase[p].rgb):hdrBase[p].rgb)*weight;
-        proxy+=proxyInput[p].rgb*weight;
+        if(!coded)proxy+=proxyInput[p].rgb*weight;
     }
     if(coded)base=HdrDecodePq(base);
     outputTex[id.xy]=float4(HdrRestore(base,coded?HdrProxy(base):Decode(proxy),Decode(proxyOutput[id.xy].rgb)),1);

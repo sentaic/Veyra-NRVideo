@@ -489,5 +489,28 @@ int wmain(int argc, wchar_t** argv) {
                             "display-latency & display-lock log fallback populates scanout and lock counters");
         } catch (const std::exception& ex) { std::cout << ex.what() << "\n"; passed = false; }
     }
+    {
+        // MiniJson parser edge cases: truncated object keys (OOB guard), malformed numbers,
+        // bad surrogate pairs, and strict 3-byte UTF-8 BOM validation.
+        const auto rejects = [](std::string_view input) {
+            try { (void)json::parse(input); return false; } catch (const std::runtime_error&) { return true; }
+        };
+        passed &= check(rejects("{"), "MiniJson rejects bare '{' without OOB read");
+        passed &= check(rejects("{   "), "MiniJson rejects whitespace-only unclosed object");
+        passed &= check(rejects("{\"a\":1,"), "MiniJson rejects trailing comma EOF");
+        passed &= check(rejects("1.2.3"), "MiniJson rejects multi-dot number");
+        passed &= check(rejects("1e2e3"), "MiniJson rejects multi-exponent number");
+        passed &= check(rejects("1--2"), "MiniJson rejects trailing sign in number");
+        passed &= check(rejects("\"\\uD800\\u0041\""), "MiniJson rejects high surrogate + non-low surrogate");
+        passed &= check(rejects("\"\\uD800\""), "MiniJson rejects lone high surrogate");
+        passed &= check(rejects("\"\\uDC00\""), "MiniJson rejects lone low surrogate");
+        passed &= check(rejects("\xEF\x00\x00{}"), "MiniJson rejects invalid 0xEF prefix as BOM");
+        try {
+            const auto withBom = json::parse("\xEF\xBB\xBF{\"ok\":true,\"n\":42.5}");
+            passed &= check(withBom["ok"].boolean() && withBom["n"].number() == 42.5, "MiniJson accepts valid UTF-8 BOM");
+            const auto pair = json::parse("\"\\uD83D\\uDE00\"");
+            passed &= check(pair.string() == "\xF0\x9F\x98\x80", "MiniJson decodes valid surrogate pair to UTF-8");
+        } catch (const std::exception& ex) { std::cout << ex.what() << "\n"; passed = false; }
+    }
     return passed ? 0 : 1;
 }

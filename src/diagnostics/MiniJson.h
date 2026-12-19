@@ -105,7 +105,7 @@ struct Parser {
         return c;
     }
     std::string str() {
-        if (s[i] != '"') fail("expected string");
+        if (i >= s.size() || s[i] != '"') fail("expected string");
         ++i;
         std::string out;
         while (i < s.size() && s[i] != '"') {
@@ -119,9 +119,13 @@ struct Parser {
             case 'r': out += '\r'; break; case 't': out += '\t'; break;
             case 'u': {
                 uint32_t c1 = hex4();
-                if (c1 >= 0xD800 && c1 < 0xDC00 && lit("\\u")) {
+                if (c1 >= 0xD800 && c1 < 0xDC00) {
+                    if (!lit("\\u")) fail("bad surrogate");
                     const uint32_t c2 = hex4();
+                    if (c2 < 0xDC00 || c2 > 0xDFFF) fail("bad surrogate");
                     c1 = 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+                } else if (c1 >= 0xDC00 && c1 <= 0xDFFF) {
+                    fail("bad surrogate");
                 }
                 utf8(out, c1);
                 break;
@@ -179,7 +183,7 @@ struct Parser {
             while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] == 'e' || s[i] == 'E')) ++i;
             double d = 0;
             const auto r = std::from_chars(s.data() + start, s.data() + i, d);
-            if (r.ec != std::errc() || i == start) fail("bad number");
+            if (i == start || r.ec != std::errc() || r.ptr != s.data() + i) fail("bad number");
             result = Value(d);
         }
         --depth;
@@ -247,7 +251,10 @@ inline void write(std::string& out, const Value& value, int indent, int level) {
 
 inline Value parse(std::string_view text) {
     detail::Parser p{text};
-    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF) p.i = 3;   // BOM
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) p.i = 3;   // UTF-8 BOM
     Value v = p.value();
     p.ws();
     if (p.i != text.size()) p.fail("trailing data");

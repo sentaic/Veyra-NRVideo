@@ -14,10 +14,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACTS = Path('E:/项目/Veyra')
+ARTIFACTS = Path(os.environ.get('VEYRA_ARTIFACTS_ROOT') or 'E:/项目/Veyra')
 FORBIDDEN = {'.pdb', '.lib', '.obj', '.h', '.hpp', '.cpp', '.c', '.zip', '.7z',
              '.pth', '.onnx', '.log', '.dmp', '.mp4', '.mkv', '.partial', '.addon64'}
 # Optional shader compilers on a build host's PATH (for example Chromium/Dawn
@@ -73,6 +74,11 @@ ALLOWED_UNSIGNED_FILES = {
     'runtime/amd-nr/LmxxfNrRuntime.dll',
     'runtime/amd-nr/LmxxfNrRuntime-Original.dll',
 }
+# OpenSSL 3 runtime DLLs staged when dynamically linked (CMake veyra_openssl_runtime).
+# Every staged unsigned copy has its SHA-256 and PE fileVersion recorded in
+# package-manifest.json['unsignedBinaries']; --release requires pinning them in
+# --unsigned-manifest (also enforced whenever --unsigned-manifest is supplied).
+OPENSSL_RUNTIME_FILES = ('libcrypto-3-x64.dll', 'libssl-3-x64.dll')
 # The beauty node's models (2.1.0): the one ONNX file a package may carry is the
 # YuNet face detector (OpenCV Zoo 47534e27, MIT), beside MediaPipe's face landmark
 # model (v0.8.9, Apache-2.0); see THIRD_PARTY_NOTICES.md. Exact path and content.
@@ -140,7 +146,130 @@ def check_models(stage):
         raise ValueError('Unaudited model files: ' + ', '.join(sorted(extra)))
 
 
-def verify_zip(path):
+def load_unsigned_manifest(path):
+    """Load optional expected SHA-256/size/fileVersion pins for unsigned DLLs.
+
+    Schema: {"files": [{"path": "libcrypto-3-x64.dll", "sha256": "<64-hex>",
+    "size": 123, "fileVersion": "3.x.y.z"}]} where size and fileVersion are optional.
+    """
+    data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    if not isinstance(data, dict) or not isinstance(data.get('files'), list):
+        raise ValueError('Unsigned manifest must be a JSON object with a "files" list')
+    expected = {}
+    for entry in data['files']:
+        if not isinstance(entry, dict) or 'path' not in entry or 'sha256' not in entry:
+            raise ValueError('Unsigned manifest entry requires "path" and "sha256"')
+        rel = relative(str(entry['path'])).as_posix()
+        key = rel.lower()
+        if key in expected:
+            raise ValueError('Duplicate path in unsigned manifest: ' + rel)
+        sha = str(entry['sha256']).lower()
+        if not re.fullmatch(r'[0-9a-f]{64}', sha):
+            raise ValueError('Invalid SHA-256 in unsigned manifest for ' + rel)
+        pin = dict(path=rel, sha256=sha)
+        if 'size' in entry and entry['size'] is not None:
+            size = entry['size']
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise ValueError('Invalid size in unsigned manifest for ' + rel)
+            pin['size'] = size
+        if 'fileVersion' in entry and entry['fileVersion'] is not None:
+            version = entry['fileVersion']
+            if not isinstance(version, str) or not version.strip():
+                raise ValueError('Invalid fileVersion in unsigned manifest for ' + rel)
+            pin['fileVersion'] = version.strip()
+        expected[key] = pin
+    return expected
+
+
+def stage_openssl_runtime(build_dir, cache, copy_fn):
+    """Stage OpenSSL 3 runtime DLLs and guard against build-dir vs prefix drift."""
+    build_dir = Path(build_dir)
+    ossl_inc = re.search(r'^OPENSSL_INCLUDE_DIR:[^=]+=(.+)$', cache, re.M)
+    ossl_bin = (Path(ossl_inc.group(1)).parent / 'bin') if ossl_inc else None
+    staged = {}
+    for ossl_dll in OPENSSL_RUNTIME_FILES:
+        built_dll = build_dir / ossl_dll
+        prefix_dll = (ossl_bin / ossl_dll) if ossl_bin else None
+        has_built = built_dll.is_file()
+        has_prefix = bool(prefix_dll and prefix_dll.is_file())
+        if has_built and has_prefix and digest(built_dll) != digest(prefix_dll):
+            raise ValueError('OpenSSL runtime differs from the linked build deployment: ' + ossl_dll)
+        if has_built:
+            source_path, origin = built_dll, 'build'
+        elif has_prefix:
+            source_path, origin = prefix_dll, 'openssl-prefix'
+        else:
+            continue
+        copy_fn(source_path, ossl_dll)
+        staged[ossl_dll.lower()] = dict(
+            path=ossl_dll,
+            source=origin,
+            size=source_path.stat().st_size,
+            sha256=digest(source_path),
+        )
+    return staged
+
+
+def audit_unsigned_binaries(stage, sig_rows, expected=None, *, require_openssl_manifest=False, openssl_sources=None):
+    """Validate Authenticode rows, check optional unsigned pins, and record identities."""
+    stage = Path(stage)
+    allowed_lower = {p.lower() for p in ALLOWED_UNSIGNED_FILES}
+    openssl_lower = {p.lower() for p in OPENSSL_RUNTIME_FILES}
+    recorded = []
+    for row in sig_rows:
+        if not row:
+            continue
+        rel = relative(row['rel']).as_posix()
+        status_val = row['status']
+        signer = row.get('signer') or ''
+        file_version = str(row.get('fileVersion') or '')
+        if status_val == 'Valid':
+            if not any(signer.startswith(prefix) for prefix in APPROVED_SIGNERS):
+                raise ValueError(f'Unapproved binary signer in stage: {rel} ({signer})')
+        elif status_val == 'NotSigned':
+            rel_lower = rel.lower()
+            is_gamesub = rel_lower.startswith(GAMESUB_UNSIGNED_PREFIXES)
+            if rel_lower not in allowed_lower and not is_gamesub:
+                raise ValueError(f'Unexpected unsigned binary in stage: {rel}')
+            if is_gamesub and (not expected or rel_lower not in expected):
+                continue
+            target = stage / rel
+            if not target.is_file():
+                raise ValueError(f'Missing audited unsigned binary in stage: {rel}')
+            actual_size = target.stat().st_size
+            actual_sha = digest(target)
+            if openssl_sources and rel_lower in openssl_sources:
+                src = openssl_sources[rel_lower]
+                if actual_sha != src['sha256'] or actual_size != src['size']:
+                    raise ValueError(f'Staged OpenSSL runtime changed after copy: {rel}')
+            pin = expected.get(rel_lower) if expected is not None else None
+            if pin is not None:
+                if actual_sha != pin['sha256']:
+                    raise ValueError(
+                        f'Unsigned binary SHA-256 mismatch for {rel}: expected {pin["sha256"]}, got {actual_sha}')
+                if 'size' in pin and actual_size != pin['size']:
+                    raise ValueError(
+                        f'Unsigned binary size mismatch for {rel}: expected {pin["size"]}, got {actual_size}')
+                if 'fileVersion' in pin and file_version != pin['fileVersion']:
+                    raise ValueError(
+                        f'Unsigned binary fileVersion mismatch for {rel}: '
+                        f'expected {pin["fileVersion"]}, got {file_version}')
+            elif rel_lower in openssl_lower and (require_openssl_manifest or expected is not None):
+                raise ValueError(
+                    f'Unsigned OpenSSL runtime requires a pinned entry in --unsigned-manifest: {rel}')
+            entry = dict(path=rel, size=actual_size, sha256=actual_sha, pinned=pin is not None)
+            if file_version:
+                entry['fileVersion'] = file_version
+            if openssl_sources and rel_lower in openssl_sources:
+                entry['source'] = openssl_sources[rel_lower]['source']
+            recorded.append(entry)
+        else:
+            raise ValueError(f'Invalid Authenticode signature in stage: {rel} ({status_val})')
+    return sorted(recorded, key=lambda item: item['path'].lower())
+
+
+def verify_zip(path, unsigned_manifest=None):
+    expected_unsigned = load_unsigned_manifest(unsigned_manifest) if unsigned_manifest is not None else None
     with zipfile.ZipFile(path) as z:
         for entry in z.infolist():
             relative(entry.filename.rstrip('/'))
@@ -158,6 +287,7 @@ def verify_zip(path):
         expected = {prefix + r['path'] for r in records} | {manifests[0]}
         if len(expected) != len(records) + 1 or set(names) != expected:
             raise ValueError('ZIP payload differs from manifest')
+        verified_by_path = {}
         for r in records:
             validate_payload(r['path'])
             info = z.getinfo(prefix + r['path'])
@@ -165,9 +295,57 @@ def verify_zip(path):
                 actual = hashlib.file_digest(stream, 'sha256').hexdigest()
             if info.file_size != r['size'] or actual != r['sha256']:
                 raise ValueError('ZIP identity mismatch: ' + r['path'])
+            verified_by_path[r['path'].lower()] = (info.file_size, actual, r['path'])
         if REQUIRED - {r['path'] for r in records}:
             raise ValueError('Missing required product/notice files')
-    return dict(archive=str(path), sha256=digest(path), verifiedFiles=len(records), status='pass')
+        unsigned_by_path = {}
+        if 'unsignedBinaries' in manifest:
+            raw_unsigned = manifest['unsignedBinaries']
+            if not isinstance(raw_unsigned, list):
+                raise ValueError('Manifest unsignedBinaries must be a list')
+            for entry in raw_unsigned:
+                if not isinstance(entry, dict) or 'path' not in entry or 'sha256' not in entry or 'size' not in entry:
+                    raise ValueError('Manifest unsignedBinaries entry missing path/size/sha256')
+                rel = relative(str(entry['path'])).as_posix()
+                key = rel.lower()
+                if key in unsigned_by_path:
+                    raise ValueError('Duplicate unsignedBinaries entry: ' + rel)
+                if key not in verified_by_path:
+                    raise ValueError('unsignedBinaries entry missing from archive: ' + rel)
+                actual_size, actual_sha, _ = verified_by_path[key]
+                sha = str(entry['sha256']).lower()
+                if isinstance(entry['size'], bool) or entry['size'] != actual_size or sha != actual_sha:
+                    raise ValueError('unsignedBinaries identity mismatch: ' + rel)
+                unsigned_by_path[key] = entry
+        if expected_unsigned is not None:
+            openssl_lower = {p.lower() for p in OPENSSL_RUNTIME_FILES}
+            for key, pin in expected_unsigned.items():
+                if key not in verified_by_path:
+                    continue
+                actual_size, actual_sha, actual_rel = verified_by_path[key]
+                if actual_sha != pin['sha256']:
+                    raise ValueError(
+                        f'Pinned unsigned SHA-256 mismatch for {actual_rel}: '
+                        f'expected {pin["sha256"]}, got {actual_sha}')
+                if 'size' in pin and actual_size != pin['size']:
+                    raise ValueError(
+                        f'Pinned unsigned size mismatch for {actual_rel}: '
+                        f'expected {pin["size"]}, got {actual_size}')
+                if 'fileVersion' in pin:
+                    recorded = unsigned_by_path.get(key)
+                    if not recorded or recorded.get('fileVersion') != pin['fileVersion']:
+                        got = recorded.get('fileVersion', '') if recorded else ''
+                        raise ValueError(
+                            f'Pinned unsigned fileVersion mismatch for {actual_rel}: '
+                            f'expected {pin["fileVersion"]}, got {got}')
+            for key in sorted(openssl_lower & set(verified_by_path)):
+                if key in unsigned_by_path and key not in expected_unsigned:
+                    raise ValueError(
+                        'Unsigned OpenSSL runtime missing from --unsigned-manifest: ' + verified_by_path[key][2])
+    result = dict(archive=str(path), sha256=digest(path), verifiedFiles=len(records), status='pass')
+    if 'unsignedBinaries' in manifest:
+        result['unsignedBinaries'] = len(unsigned_by_path)
+    return result
 
 
 def source_snapshot(output, label, app_sha):
@@ -252,12 +430,17 @@ def main():
     p.add_argument('--gamesub-cache', type=Path, help='Cache directory containing GameSub Python runtime, wheels and CHS/CHT DBs')
     p.add_argument('--skip-gamesub', action='store_true', help='Skip bundling GameSub runtime and subtitle databases')
     p.add_argument('--output', type=Path)
+    p.add_argument('--artifacts-root', type=Path, default=ARTIFACTS,
+                   help='Artifact root containing tmp/deps/output (default: VEYRA_ARTIFACTS_ROOT or E:/项目/Veyra)')
+    p.add_argument('--unsigned-manifest', type=Path,
+                   help='Optional JSON manifest pinning expected sha256/size/fileVersion for ALLOWED_UNSIGNED_FILES '
+                        '(required for unsigned OpenSSL 3 DLLs when --release is set)')
     p.add_argument('--label', default='2.0.0')
     p.add_argument('--no-archive', action='store_true')
     p.add_argument('--release', action='store_true', help='Require a clean source tree and include corresponding-source links')
     args = p.parse_args()
     if args.verify:
-        print(json.dumps(verify_zip(args.verify), indent=2))
+        print(json.dumps(verify_zip(args.verify, unsigned_manifest=args.unsigned_manifest), indent=2))
         return
     for field in ('build', 'runtime_source', 'legacy_licenses', 'qt', 'qt_licenses', 'output'):
         if getattr(args, field) is None:
@@ -274,8 +457,10 @@ def main():
         if not (ROOT / 'docs' / ('BUILD_' + version + '.md')).is_file():
             raise ValueError('Public release requires version-specific corresponding-source instructions')
     notes = 'RELEASE_NOTES_' + version + '.md' if (ROOT / 'docs' / ('RELEASE_NOTES_' + version + '.md')).is_file() else 'RELEASE_NOTES_2.0.0.md'
-    if not args.output.resolve().is_relative_to(ARTIFACTS.resolve()):
-        raise ValueError('Candidate output must stay in the E: artifact tree')
+    expected_unsigned = load_unsigned_manifest(args.unsigned_manifest) if args.unsigned_manifest else None
+    artifacts = args.artifacts_root.resolve()
+    if not args.output.resolve().is_relative_to(artifacts):
+        raise ValueError(f'Candidate output must stay in the artifact tree ({artifacts})')
     cache = (args.build / 'CMakeCache.txt').read_text(encoding='utf8')
     ffmpeg = args.ffmpeg_root or Path(re.search(r'^VEYRA_FFMPEG_ROOT:[^=]+=(.+)$', cache, re.M).group(1))
     ffbuild = audit_ffmpeg(ffmpeg)
@@ -287,7 +472,7 @@ def main():
         raise FileExistsError('Refusing to reuse a candidate')
     stage.mkdir(parents=True)
     env = os.environ.copy()
-    tmp = Path(tempfile.mkdtemp(prefix='package-' + args.label + '-', dir=ARTIFACTS / 'tmp'))
+    tmp = Path(tempfile.mkdtemp(prefix='package-' + args.label + '-', dir=artifacts / 'tmp'))
     env.update(TEMP=str(tmp), TMP=str(tmp))
     system_root = os.environ.get('SystemRoot', r'C:\Windows')
     # Isolate windeployqt PATH from host user apps (prevents third-party
@@ -372,13 +557,7 @@ def main():
             copy(ffmpeg / 'share/ffmpeg' / source,'licenses/' + target)
     if not (stage / 'dav1d.dll').is_file():
         copy(ffmpeg / 'bin/dav1d.dll', 'dav1d.dll')
-    ossl_inc = re.search(r'^OPENSSL_INCLUDE_DIR:[^=]+=(.+)$', cache, re.M)
-    ossl_bin = (Path(ossl_inc.group(1)).parent / 'bin') if ossl_inc else None
-    for ossl_dll in ('libcrypto-3-x64.dll', 'libssl-3-x64.dll'):
-        if (args.build / ossl_dll).is_file():
-            copy(args.build / ossl_dll, ossl_dll)
-        elif ossl_bin and (ossl_bin / ossl_dll).is_file():
-            copy(ossl_bin / ossl_dll, ossl_dll)
+    openssl_sources = stage_openssl_runtime(args.build, cache, copy)
 
     # These are the pinned, already approved runtime identities, including kernels.
     lock = json.loads(lock_path.read_text(encoding='utf8'))
@@ -424,7 +603,7 @@ foreach($f in $lock.files) {
             if not (ROOT / 'licenses' / name).is_file():
                 copy(f, 'licenses/' + name)
     tree(ROOT / 'licenses', 'licenses')
-    copy(ARTIFACTS / 'deps/moonlight/moonlight-common-c/LICENSE.txt', 'licenses/moonlight/LICENSE.txt')
+    copy(artifacts / 'deps/moonlight/moonlight-common-c/LICENSE.txt', 'licenses/moonlight/LICENSE.txt')
     copy(ROOT / 'src/ngx/transfusion/LICENSE.txt', 'licenses/DLSSG-Transfusion-MIT.txt')
     copy(ROOT / 'third_party/soundtouch/COPYING.TXT', 'licenses/SoundTouch-LGPL-2.1.txt')
     copy(ROOT / 'third_party/soundtouch/VEYRA_ORIGIN.md', 'licenses/SoundTouch-origin.md')
@@ -456,7 +635,7 @@ foreach($f in $lock.files) {
 
     tree(ROOT / 'docs/images/2.0.0', 'docs/images/2.0.0')
     if not args.skip_gamesub:
-        gamesub_cache = args.gamesub_cache or (ARTIFACTS / 'deps' / 'antigravity-224-gamesub')
+        gamesub_cache = args.gamesub_cache or (artifacts / 'deps' / 'antigravity-224-gamesub')
         if not (gamesub_cache / 'python.zip').is_file():
             raise ValueError(f'Missing GameSub cache at {gamesub_cache}; pass --gamesub-cache or prepare it via scripts/gamesub/stage_runtime.py --prepare --include-gtavi-db')
         subprocess.run([sys.executable, str(ROOT / 'scripts' / 'gamesub' / 'stage_runtime.py'),
@@ -469,32 +648,32 @@ foreach($f in $lock.files) {
 $root=$env:VEYRA_STAGE_ROOT;
 $rows=Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Extension -in '.exe','.dll' } | ForEach-Object {
   $s=Get-AuthenticodeSignature -LiteralPath $_.FullName;
+  $v=$_.VersionInfo;
   [pscustomobject]@{
     rel=$_.FullName.Substring($root.Length+1).Replace('\','/');
     status=[string]$s.Status;
-    signer=if($s.SignerCertificate){$s.SignerCertificate.Subject}else{''}
+    signer=if($s.SignerCertificate){$s.SignerCertificate.Subject}else{''};
+    fileVersion="$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)"
   }
 };
 @($rows) | ConvertTo-Json -Depth 4"""
-    sig_rows = json.loads(subprocess.check_output(
+    sig_raw = subprocess.check_output(
         ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', stage_sig_script],
-        env=stage_audit_env, timeout=290).decode('utf-8-sig'))
-    if isinstance(sig_rows, dict):
+        env=stage_audit_env, timeout=290).decode('utf-8-sig').strip()
+    sig_rows = json.loads(sig_raw) if sig_raw else []
+    if sig_rows is None:
+        sig_rows = []
+    elif isinstance(sig_rows, dict):
         sig_rows = [sig_rows]
-    for row in sig_rows:
-        rel = row['rel']
-        status_val = row['status']
-        signer = row['signer']
-        if status_val == 'Valid':
-            if not any(signer.startswith(prefix) for prefix in APPROVED_SIGNERS):
-                raise ValueError(f'Unapproved binary signer in stage: {rel} ({signer})')
-        elif status_val == 'NotSigned':
-            rel_lower = rel.lower()
-            if (rel_lower not in {p.lower() for p in ALLOWED_UNSIGNED_FILES}
-                    and not rel_lower.startswith(GAMESUB_UNSIGNED_PREFIXES)):
-                raise ValueError(f'Unexpected unsigned binary in stage: {rel}')
-        else:
-            raise ValueError(f'Invalid Authenticode signature in stage: {rel} ({status_val})')
+    unsigned_records = audit_unsigned_binaries(
+        stage, sig_rows, expected_unsigned,
+        require_openssl_manifest=args.release,
+        openssl_sources=openssl_sources)
+    openssl_lower = {name.lower() for name in OPENSSL_RUNTIME_FILES}
+    for entry in unsigned_records:
+        if entry['path'].lower() in openssl_lower:
+            print(f"Unsigned OpenSSL runtime recorded: {entry['path']} sha256={entry['sha256']} "
+                  f"size={entry['size']} fileVersion={entry.get('fileVersion', '')} pinned={entry['pinned']}")
     records = []
     for f in sorted(stage.rglob('*')):
         if f.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -506,7 +685,10 @@ $rows=Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Extens
     commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD']).decode().strip()
     changed = subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain']).decode('utf8')
     manifest = dict(schema=2, version=version, candidate=args.label, baseCommit=commit,
-                    worktreeDirty=bool(changed), releaseReady=args.release, files=records)
+                    worktreeDirty=bool(changed), releaseReady=args.release, files=records,
+                    unsignedBinaries=unsigned_records)
+    if args.unsigned_manifest:
+        manifest['unsignedManifestSha256'] = digest(args.unsigned_manifest)
     if args.release:
         manifest['correspondingSource'] = dict(
             application='https://github.com/Likely7/Veyra-NRVideo/archive/refs/tags/v' + version + '.zip',
@@ -521,7 +703,7 @@ $rows=Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Extens
     with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for name in [r['path'] for r in records] + ['package-manifest.json']:
             z.write(stage / name, stage.name + '/' + name)
-    result = verify_zip(archive)
+    result = verify_zip(archive, unsigned_manifest=args.unsigned_manifest)
     archive.with_suffix('.zip.sha256').write_text(result['sha256'] + '  ' + archive.name + '\n', encoding='ascii')
     (args.output / 'package-audit.json').write_text(json.dumps(result, indent=2), encoding='utf8')
     print(json.dumps(result, indent=2))

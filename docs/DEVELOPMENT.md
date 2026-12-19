@@ -50,3 +50,27 @@ Qt 主程序是 `veyra_qml_ui.exe`。默认开发构建可通过 `Veyra.cmd` 启
 PS5 使用新的独立 Chiaki stage，按 `scripts/remoteplay/patches/0001..0005` 顺序打补丁并运行 verify-chiaki-stage.py；保留原 stage。nanopb 生成器需把依赖包的 protobuf/tools/protoc 放入**子进程** PATH。不得改全局 PATH 或复用未核验的生成缓存。
 
 Linux 独立 OBS 模块与验证见 [OBS_FILTER.md](OBS_FILTER.md)。
+
+## `FastMjpegDecoder` 独立单测与 WC 基准（无需 Qt / FFmpeg）
+
+`src/source/FastMjpegDecoder.cpp` 为独立 C++20/SSE2 基线 MJPEG 解码器（无全局 `/arch:AVX2`；标记扫描按 CPUID + OSXSAVE + `XCR0[2:1]` + AVX2 运行时分发至 `scanMarkerChunkAvx2` 并在退出前执行 `_mm256_zeroupper()`）：
+
+- **Write-Combining (WC) 条带合并写入**：每个 worker 在 L1D 维护 `kStripWidth = 256` 像素的 `alignas(64)` `StripWriter`（4:2:2 / 4:4:4 约 3 KB，4:2:0 约 6 KB），`decodeBlock8x8` 直接写入条带缓冲，色度在 L1 内打包为 NV12，再通过 `copyRowCoalesced` 按连续 16/8/4/2 字节对齐块顺序刷入目标平面，避免直接对 D3D12 `UPLOAD` 堆做跨步逐 MCU 写入触发 WC 写放大；代理图查表 `ProxyLookup` 跨帧缓存并直接从 `strip.yBuf` 采样。
+- **有界屏障与定向唤醒**：使用 16 槽 `alignas(64)` `WorkerWakeSlot` 仅唤醒 `1..usedWorkers-1`（64 位单调 epoch 防止长期运行回绕），`scanDone` / `scanReadyEpoch` / `pendingWorkers` 均采用 `512` 次 `_mm_pause()` + `4` 次 `yield()` + `seq_cst` Dekker 标志保护的 `std::atomic::wait`；载荷 `< 256 KiB` 时由主线程单次扫描减少一次屏障。
+- **头部分段暂存提交**：`parseHeaders()` 先将 DQT/DHT 暂存并校验全部段与分量表索引，通过后才原子提交到持久表，确保损坏/截断帧不会污染后续帧。
+- **稀疏 RST 扫描与融合 AC 表**：取消每 MCU `RstMarkerEntry` 向量，改用 ~128 个稀疏样本按压缩字节均衡切分并用 4 KB `fastAc`（`kFastHuffBits = 10`）单次查表解码短 AC 符号与幅值扩展。
+
+构建与验证命令（`veyra_fast_mjpeg_tests` 已在 `CMakeLists.txt` 的 `enable_testing()` 之后注册到 CTest）：
+
+```powershell
+cmake --build out\build\x64-release --parallel 2 --target veyra_fast_mjpeg_tests
+ctest --test-dir out\build\x64-release -R veyra_fast_mjpeg_tests --output-on-failure --timeout 120
+# 常规缓存目标基准（可追加 [iters] [dump.nv12]）
+.\out\build\x64-release\veyra_fast_mjpeg_tests.exe --bench <frame.jpg> <width> <height> 120
+# 额外使用 VirtualAlloc(PAGE_READWRITE | PAGE_WRITECOMBINE) 模拟上传堆并校对 Y/UV/proxy 逐字节一致
+.\out\build\x64-release\veyra_fast_mjpeg_tests.exe --bench-wc <frame.jpg> <width> <height> 120
+```
+
+注：`--bench-wc` 在本机统一内存上模拟 WC 属性（真实独立 PCIe GPU 的 D3D12 `UPLOAD` 堆表现仍需实卡复测）。
+
+完整无 Qt / FFmpeg 独立 CTest（12 项用例，7 个目标：`veyra_fast_mjpeg_tests`、`veyra_logger_tests`、`veyra_vrr_profile_tests`、`veyra_live_timing_tests`、`veyra_capture_auto_adapt_tests`、`veyra_hdmi_bitstream_tests`、`veyra_screenshot_alpha_tests`，其中 `veyra_live_timing_tests` 与 `veyra_capture_auto_adapt_tests` 已移出 `VEYRA_FFMPEG_ROOT` 守卫）：在 x64 VS 开发环境（`vcvars64.bat`）执行 `cmake --build out\build\x64-release --parallel 2 --target <targets>` 后，直接运行 `ctest --test-dir out\build\x64-release --output-on-failure --timeout 120`。

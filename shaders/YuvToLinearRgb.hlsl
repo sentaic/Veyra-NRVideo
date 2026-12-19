@@ -44,13 +44,6 @@ Texture2D<uint2> elChromaPlane : register(t13);
 Texture2D<float4> elCurvePlane : register(t14);
 RWTexture2D<float4> linearRgb : register(u0);
 
-float ExpandLimited(float c)
-{
-    // 16..235 -> 0..1 (8-bit ranges; P010 carries the same studio swing in
-    // the top bits, so the normalized sample maps identically).
-    return saturate((c - 16.0 / 255.0) * 255.0 / 219.0);
-}
-
 float3 YuvToRgb(float y, float2 uv)
 {
     // P010 is stored as 10 significant HIGH bits in 16-bit UNORM. Its

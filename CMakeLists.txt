@@ -464,6 +464,9 @@ veyra_add_compute_shader(veyra_shader_smart_sr_probe_reduce SmartSrProbeReduce)
 veyra_add_compute_shader(veyra_shader_smart_sr_probe_residual SmartSrProbeResidual)
 veyra_add_nis_shaders(veyra_shader_nis)
 enable_testing()
+add_test(NAME veyra_fast_mjpeg_tests COMMAND veyra_fast_mjpeg_tests)
+add_test(NAME veyra_logger_tests COMMAND veyra_logger_tests "${CMAKE_CURRENT_BINARY_DIR}/tests/logger-results")
+add_test(NAME veyra_vrr_profile_tests COMMAND veyra_vrr_profile_tests)
 
 add_subdirectory(tests/hdmi-bitstream)
 add_subdirectory(tests/screenshot-alpha)
@@ -854,6 +857,21 @@ if(TARGET veyra_ngx AND TARGET veyra_nvof AND VEYRA_FFMPEG_ROOT)
     veyra_shader_amd_thin_grow veyra_shader_amd_motion_blur veyra_shader_amd_xess_depth)
 endif()
 
+# Standalone SDK/FFmpeg-free unit tests (kept outside the VEYRA_FFMPEG_ROOT guard).
+add_executable(veyra_live_timing_tests tests/unit/LivePresentationTimingTests.cpp)
+target_compile_features(veyra_live_timing_tests PRIVATE cxx_std_20)
+target_compile_options(veyra_live_timing_tests PRIVATE /utf-8)
+target_include_directories(veyra_live_timing_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME veyra_live_timing COMMAND veyra_live_timing_tests)
+
+add_executable(veyra_capture_auto_adapt_tests tests/unit/CaptureAutoAdaptTests.cpp)
+target_compile_features(veyra_capture_auto_adapt_tests PRIVATE cxx_std_20)
+target_compile_options(veyra_capture_auto_adapt_tests PRIVATE /utf-8)
+target_include_directories(veyra_capture_auto_adapt_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(veyra_capture_auto_adapt_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(veyra_capture_auto_adapt_tests PRIVATE ole32 strmiids)
+add_test(NAME veyra_capture_auto_adapt_tests COMMAND veyra_capture_auto_adapt_tests)
+
 # ---------------------------------------------------------------------------
 # veyra_media: FFmpeg demux/decode (Phase 3). Links only the Playbook 3.4
 # dependency set from the pinned vcpkg install.
@@ -1092,16 +1110,11 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
   target_compile_definitions(veyra_capture_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(veyra_capture_tests PRIVATE veyra_sources)
 
-  add_executable(veyra_live_timing_tests tests/unit/LivePresentationTimingTests.cpp)
   add_executable(veyra_control_paint_tests tests/integration/ControlPaintTests.cpp)
   target_compile_features(veyra_control_paint_tests PRIVATE cxx_std_20)
   target_compile_definitions(veyra_control_paint_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_include_directories(veyra_control_paint_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/ui)
   target_link_libraries(veyra_control_paint_tests PRIVATE veyra_base comctl32 gdiplus uxtheme gdi32 user32 ole32)
-  target_compile_features(veyra_live_timing_tests PRIVATE cxx_std_20)
-  target_compile_options(veyra_live_timing_tests PRIVATE /utf-8)
-  target_include_directories(veyra_live_timing_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  add_test(NAME veyra_live_timing COMMAND veyra_live_timing_tests)
 
   # Frame pacing repair and the adaptive multiplier (ported from PushFPS): header-only logic.
   add_executable(veyra_frame_pacing_repair_tests tests/unit/FramePacingRepairTests.cpp)
@@ -1224,12 +1237,6 @@ include_directories(${FFMPEG_INCLUDE_DIRS})
   target_include_directories(veyra_capture_format_selection_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_definitions(veyra_capture_format_selection_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(veyra_capture_format_selection_tests PRIVATE ole32 strmiids)
-  add_executable(veyra_capture_auto_adapt_tests tests/unit/CaptureAutoAdaptTests.cpp)
-  target_compile_features(veyra_capture_auto_adapt_tests PRIVATE cxx_std_20)
-  target_compile_options(veyra_capture_auto_adapt_tests PRIVATE /utf-8)
-  target_include_directories(veyra_capture_auto_adapt_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_compile_definitions(veyra_capture_auto_adapt_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-  target_link_libraries(veyra_capture_auto_adapt_tests PRIVATE ole32 strmiids)
   add_executable(veyra_presentation_worker_tests tests/unit/LiveGpuSchedulerTests.cpp)
   add_executable(veyra_async_display_query_tests tests/unit/AsyncDisplayQueryTests.cpp)
   add_executable(veyra_tearing_detector_tests tests/unit/TearingDetectorTests.cpp)

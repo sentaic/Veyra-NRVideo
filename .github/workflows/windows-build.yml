@@ -204,6 +204,20 @@ jobs:
               throw "QML deployment is missing $file"
             }
           }
+          # Stage dynamically linked OpenSSL 3 runtime DLLs copied beside veyra_qml_ui (CMake veyra_openssl_runtime, e77df27).
+          foreach ($osslDll in 'libcrypto-3-x64.dll', 'libssl-3-x64.dll') {
+            $osslSrc = Join-Path C:\b $osslDll
+            if (-not (Test-Path -LiteralPath $osslSrc -PathType Leaf)) { continue }
+            $osslDst = Join-Path $stage $osslDll
+            $srcHash = (Get-FileHash -LiteralPath $osslSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (Test-Path -LiteralPath $osslDst -PathType Leaf) {
+              $dstHash = (Get-FileHash -LiteralPath $osslDst -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($srcHash -ne $dstHash) { throw "Conflicting OpenSSL runtime DLL in CI stage: $osslDll" }
+            } else {
+              Copy-Item -LiteralPath $osslSrc -Destination $osslDst
+            }
+            Write-Host "$osslDll  $srcHash"
+          }
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" $stage
           foreach ($f in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README_EN.md') { Copy-Item $f $stage }
           @'

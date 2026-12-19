@@ -1,0 +1,82 @@
+name: Windows standalone unit tests
+
+# Fast, SDK-free check on a clean Windows runner without Qt, FFmpeg, DLSS,
+# NVOF, CUDA, or libdovi. Builds the standalone CPU CTest targets plus the
+# YuvToLinearRgb HLSL variants (via the Windows SDK dxc.exe) and runs ctest.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/windows-unit-tests.yml'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'cmake/VeyraShaders.cmake'
+      - 'src/source/FastMjpegDecoder.*'
+      - 'include/veyra/source/FastMjpegDecoder.h'
+      - 'tests/unit/FastMjpegDecoderTests.cpp'
+      - 'shaders/YuvToLinearRgb.hlsl'
+  pull_request:
+    paths:
+      - '.github/workflows/windows-unit-tests.yml'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'cmake/VeyraShaders.cmake'
+      - 'src/source/FastMjpegDecoder.*'
+      - 'include/veyra/source/FastMjpegDecoder.h'
+      - 'tests/unit/FastMjpegDecoderTests.cpp'
+      - 'shaders/YuvToLinearRgb.hlsl'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-unit-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Configure (preset x64-release, no Qt/FFmpeg/DLSS)
+        run: |
+          cmake --preset x64-release `
+            -DVEYRA_BUILD_QML_UI=OFF `
+            -DVEYRA_BUILD_QT_PROBE=OFF
+
+      - name: Build standalone unit tests and YuvToLinearRgb shaders
+        run: |
+          cmake --build out/build/x64-release --parallel --target `
+            veyra_fast_mjpeg_tests `
+            veyra_logger_tests `
+            veyra_vrr_profile_tests `
+            veyra_live_timing_tests `
+            veyra_capture_auto_adapt_tests `
+            veyra_hdmi_bitstream_tests `
+            veyra_shader_yuv_to_rgb `
+            veyra_shader_p210_input
+
+      - name: Run standalone CTest suite
+        run: |
+          # Exclude screenshot_alpha: ScreenshotAlphaTests.cpp requires ID3D12InfoQueue
+          # (D3D12 debug layer / Graphics Tools), which is absent on hosted runners.
+          $audio = Get-Service -Name AudioSrv -ErrorAction SilentlyContinue
+          if ($audio -and $audio.Status -eq 'Running') {
+            $exclude = '^screenshot_alpha$'
+          } else {
+            Write-Host 'AudioSrv is not running; skipping WASAPI endpoint checks.'
+            $exclude = '^(screenshot_alpha|veyra_hdmi_bitstream_(endpoint|format-change|missing-device))$'
+          }
+          ctest --test-dir out/build/x64-release --output-on-failure --no-tests=error --timeout 120 -E $exclude

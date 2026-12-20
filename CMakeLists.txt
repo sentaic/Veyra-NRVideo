@@ -1687,6 +1687,12 @@ include_directories(${FFMPEG_INCLUDE_DIRS})
 # opt-in so a normal product build never depends on Qt being present.
 option(VEYRA_BUILD_QT_PROBE "Build the Qt + D3D12 host probe" OFF)
 option(VEYRA_BUILD_QML_UI "Build the QML front end" OFF)
+option(VEYRA_OCAP_PATCH "Build a drop-in capture player with isolated OCap shaders" OFF)
+if(VEYRA_OCAP_PATCH)
+  set_property(SOURCE src/base/RuntimePaths.cpp APPEND PROPERTY COMPILE_DEFINITIONS VEYRA_OCAP_PATCH=1)
+  set_property(SOURCE apps/veyra-qml/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    VEYRA_OCAP_BASE_VERSION="${PROJECT_VERSION}")
+endif()
 if(VEYRA_BUILD_QT_PROBE OR VEYRA_BUILD_QML_UI)
   find_package(Qt6 6.8 QUIET COMPONENTS Core Gui Qml Quick QuickControls2 Widgets Network)
 endif()

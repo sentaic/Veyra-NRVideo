@@ -35,6 +35,12 @@ std::filesystem::path applicationRoot()
 
 std::filesystem::path shaderDirectory()
 {
+#ifdef VEYRA_OCAP_PATCH
+    // The installed player and the stock player use different shader contracts.
+    // Keep the stock set intact for rollback. Build-tree tools still use shaders/.
+    if (!managedRoot().empty())
+        return executableDirectory() / "OCapPatch" / "shaders";
+#endif
     const auto besideExecutable = executableDirectory() / "shaders";
     if (std::filesystem::exists(besideExecutable)) return besideExecutable;
     return applicationRoot() / "shaders";

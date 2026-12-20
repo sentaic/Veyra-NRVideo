@@ -662,6 +662,20 @@ void __cdecl fatalInvalidParameterHandler(const wchar_t*, const wchar_t*, const 
     logFatalCrt("invalid_parameter");
     std::abort();
 }
+#ifdef VEYRA_OCAP_BASE_VERSION
+// A partial overlay must not fall back to the original shader constant-buffer layout.
+bool ocapPackageReady() {
+    const auto shaders = runtime::shaderDirectory();
+    if (shaders.parent_path().filename() != L"OCapPatch") return false;
+    for (const auto* name : {L"CaptureSdr.dxil", L"PresentBlit_ps.dxil", L"PresentAdaptive_ps.dxil"}) {
+        if (!QFileInfo(QString::fromStdWString((shaders / name).wstring())).isFile()) return false;
+    }
+    QFile package(QString::fromStdWString((runtime::applicationRoot() / L"package-manifest.json").wstring()));
+    if (!package.open(QIODevice::ReadOnly) || package.size() > 4 * 1024 * 1024) return false;
+    return QJsonDocument::fromJson(package.readAll()).object().value(QStringLiteral("version")).toString()
+        == QStringLiteral(VEYRA_OCAP_BASE_VERSION);
+}
+#endif
 } // namespace
 
 static int runApplication(int argc, char** argv, QString& restartProgram, QStringList& restartArgs) {
@@ -732,6 +746,15 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
         }
     }
     const bool quietStartupFailure = updateProbe || hasExitAfter;
+#ifdef VEYRA_OCAP_BASE_VERSION
+    if (!ocapPackageReady()) {
+        const auto hint = QStringLiteral("请把完整补丁复制到 Veyra " VEYRA_OCAP_BASE_VERSION
+                                         " 原版中含 veyra_qml_ui.exe 的文件夹，再从原来的 Veyra.exe 启动。");
+        if (!quietStartupFailure)
+            MessageBoxW(nullptr, reinterpret_cast<LPCWSTR>(hint.utf16()), L"Veyra · OCap", MB_OK | MB_ICONERROR);
+        return 2;
+    }
+#endif
     QFile prefFile(QString::fromStdWString((dataDirectory / L"qml-preferences.v1.json").wstring()));
     QJsonObject saved;
     if (prefFile.open(QIODevice::ReadOnly)) {

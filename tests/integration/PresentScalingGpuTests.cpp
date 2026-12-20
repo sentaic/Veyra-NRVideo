@@ -306,6 +306,7 @@ struct Gpu {
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
     ComPtr<ID3D12QueryHeap> queries;
     ComPtr<ID3D12Resource> queryReadback;
+    ComPtr<ID3D12Resource> doviTable;
     std::string adapterName;
 
     ~Gpu()
@@ -341,8 +342,8 @@ struct Gpu {
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
         event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-        // Same layout as pipeline::GraphicsPass: 16 root constants at b0, one
-        // SRV table at t0, a static linear clamp sampler at s0.
+        // Match VideoPresenter's PresentBlit layout, even for SDR tests with
+        // expansion disabled. D3D12 validates both CBs when creating the PSO.
         D3D12_DESCRIPTOR_RANGE1 range{};
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         range.NumDescriptors = 1;
@@ -352,17 +353,20 @@ struct Gpu {
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_ROOT_PARAMETER1 params[2]{};
+        D3D12_ROOT_PARAMETER1 params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        params[0].Constants.Num32BitValues = 16;
+        params[0].Constants.Num32BitValues = 20;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         params[1].DescriptorTable.NumDescriptorRanges = 1;
         params[1].DescriptorTable.pDescriptorRanges = &range;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[2].Descriptor.ShaderRegister = 1;
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC rd{};
         rd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-        rd.Desc_1_1.NumParameters = 2;
+        rd.Desc_1_1.NumParameters = 3;
         rd.Desc_1_1.pParameters = params;
         rd.Desc_1_1.NumStaticSamplers = 1;
         rd.Desc_1_1.pStaticSamplers = &sampler;
@@ -397,6 +401,13 @@ struct Gpu {
         qh.Count = 2;
         if (FAILED(device->CreateQueryHeap(&qh, IID_PPV_ARGS(&queries)))) return false;
         queryReadback = buffer(16, D3D12_HEAP_TYPE_READBACK);
+        constexpr size_t tableBytes = 1536; // One aligned VideoPresenter table slot.
+        doviTable = buffer(tableBytes, D3D12_HEAP_TYPE_UPLOAD);
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{0, 0};
+        if (!doviTable || FAILED(doviTable->Map(0, &noRead, &mapped))) return false;
+        std::memset(mapped, 0, tableBytes);
+        doviTable->Unmap(0, nullptr);
         return queryReadback != nullptr;
     }
 
@@ -515,11 +526,12 @@ struct Gpu {
         list->SetGraphicsRootSignature(root.Get());
         list->SetPipelineState(v.widthRatio != 1.0f ? adaptivePso.Get() : pso.Get());
         const double fit = std::min(v.dstW / v.renderW, v.dstH / v.renderH);
-        const float constants[16] = {float(v.renderW), float(v.renderH), flags, float(1.0 / fit),
+        const float constants[20] = {float(v.renderW), float(v.renderH), flags, float(1.0 / fit),
                                      float(v.dstW), float(v.dstH), float(v.cx), float(v.cy),
                                      0, 0, 203, 0, 0, 0, v.widthRatio, 0};
-        list->SetGraphicsRoot32BitConstants(0, 16, constants, 0);
+        list->SetGraphicsRoot32BitConstants(0, 20, constants, 0);
         list->SetGraphicsRootDescriptorTable(1, srvHeap->GetGPUDescriptorHandleForHeapStart());
+        list->SetGraphicsRootConstantBufferView(2, doviTable->GetGPUVirtualAddress());
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         if (timed) list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         for (int i = 0; i < draws; ++i) list->DrawInstanced(3, 1, 0, 0);

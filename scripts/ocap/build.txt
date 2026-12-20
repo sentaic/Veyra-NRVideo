@@ -1,0 +1,85 @@
+Veyra @VERSION@ | Third-party capture overlay | 2026-12-20
+
+Based on Veyra 2.2.6 by Likely7 and Veyra contributors.
+Official base distribution https://github.com/Likely7/Veyra-NRVideo/releases/tag/v2.2.6
+OCap source revision @COMMIT@
+Use the attached source.zip for this build. The branch may change. Per-file
+changes and commit history from our upstream baseline are in CHANGES.txt.
+The source contains the player, shader source, project-specific dependencies,
+build scripts, tests and QML code. Reuse the unmodified images and fonts from
+the installed qml/Veyra directory. Keep LICENSE, NOTICE.md, THIRD_PARTY_NOTICES.md
+and the original distribution's license files and notices.
+
+This build adds parallel MJPEG decoding, native-resolution SDR capture optimizations,
+preview scaling corrections and a separate shader directory for rollback. It needs
+the original GPU assets. No vendor AI DLL, driver, AI weight, update worker, Qt,
+FFmpeg runtime or upstream launcher is supplied by this patch.
+The signed update trust key is the original public verification key. There is no
+private key or updater replacement. Official updates may supersede this build.
+Only the player is replaced. Restoring the original EXE restores its shader paths.
+No binding or compatibility with a future release is implied.
+
+Build from source on Windows x64
+
+Use MSVC 14.51, Windows SDK 10.0.26100.0, CMake 4.1, Ninja, Qt 6.8.3 MSVC x64
+(Core, Quick, Declarative and SVG) and the DirectX shader compiler. Use an isolated
+developer shell and the x64-release preset. Start from the included source snapshot.
+In scripts/ci/fetch-sdks.ps1 use the recorded DLSS, NVIDIA Optical Flow, AMF, XeSS,
+NV Codec and FidelityFX header pins. External SDK terms apply.
+Additional headers only, extracted under $cuda and $dml without system installation:
+https://pypi.org/project/nvidia-cuda-runtime-cu12/12.8.90/
+https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4
+https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4
+The latter packages should yield $dml/ort/build/native/include and $dml/dml/include.
+The CUDA package supplies $cuda/nvidia/cuda_runtime/include/cuda.h.
+
+Use FFmpeg 9.0.2 with the patches in scripts/ffmpeg and the recipe in
+scripts/ci/make-ffmpeg-overlay.py and .github/workflows/windows-build.yml.
+This build uses matching FFmpeg/OpenSSL headers and MSVC import libraries under
+$media/include, $media/lib and the supplied FindFFMPEG.cmake in $media/share/ffmpeg/.
+Import libraries for the local build were made with dumpbin /exports and
+lib /def /machine:x64 using the matching CI runtime binaries.
+OpenSSL 3.6.5 libcrypto-3-x64.dll is from the same CI build, unmodified.
+https://github.com/sentaic/Veyra-NRVideo/actions/runs/50519487436
+https://github.com/openssl/openssl/tree/openssl-3.6.5
+https://github.com/microsoft/vcpkg/tree/30ef65cad98f08e7197c9a1656fbd871bcb72f2d/ports/openssl
+https://github.com/microsoft/vcpkg/tree/30ef65cad98f08e7197c9a1656fbd871bcb72f2d/ports/ffmpeg
+See OPENSSL-LICENSE.txt and the license and source notices for individual components.
+https://download.qt.io/archive/qt/6.8/6.8.3/submodules/
+
+Configure the x64-release preset with the following options. Replace the directory
+placeholders with your own local paths. The public verification key comes from
+portable-update-trust.json in a verified Veyra 2.2.6 portable release.
+
+VEYRA_BUILD_QML_UI=ON
+VEYRA_OCAP_PATCH=ON
+VEYRA_DISPLAY_VERSION=@VERSION@
+VEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON
+VEYRA_ENABLE_LIBDOVI=OFF
+VEYRA_UPDATE_PUBLIC_KEY=<original public verification key>
+VEYRA_DLSS_SDK_ROOT=<sdk>/DLSS
+VEYRA_NVOF_SDK_ROOT=<sdk>/Optical-Flow-SDK
+VEYRA_NVENC_HEADERS_ROOT=<sdk>/nv-codec-headers
+VEYRA_FIDELITYFX2_ROOT=<sdk>/FidelityFX-SDK/Kits/FidelityFX
+VEYRA_AMF_SDK_ROOT=<sdk>/AMF/amf/public
+VEYRA_XESS_ROOT=<sdk>/xess
+VEYRA_CUDA_DRIVER_INCLUDE_DIR=<cuda>/nvidia/cuda_runtime/include
+VEYRA_ORT_DML_ROOT=<dml>
+VEYRA_FFMPEG_ROOT=<media>
+CMAKE_PREFIX_PATH=<qt>
+OPENSSL_INCLUDE_DIR=<media>/include
+OPENSSL_ROOT_DIR=<media>
+LIB_EAY_RELEASE=<media>/lib/libcrypto.lib
+SSL_EAY_RELEASE=<media>/lib/libssl.lib
+CMAKE_AUTOGEN_PARALLEL=2
+
+Build the veyra_qml_ui target, including the DXIL targets in the overlay.
+In this build the x86 virtual-camera installer is not packaged. If the VS 2022
+Win32 generator is unavailable, omit only the order-only dependency
+add_dependencies(veyra_qml_ui veyra_virtualcam_components) in CMakeLists.txt
+of the build tree. Keep the camera transport library. Build the DXIL targets
+whose outputs are listed in SHA256SUMS.txt, including nested shader directories.
+Copy the resulting player next to the original Qt/media files. Use the unchanged
+libcrypto-3-x64.dll and place all of this build's shaders in OCapPatch/shaders.
+The ordinary source build keeps its default shader paths when VEYRA_OCAP_PATCH is off.
+The checksum file documents this particular build and does not lock DLL replacement.

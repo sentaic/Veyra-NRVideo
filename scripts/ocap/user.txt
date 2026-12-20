@@ -1,0 +1,29 @@
+Veyra @VERSION@ 采集补丁
+适用于 Windows 11 x64 的 Veyra 2.2.6 便携版。NVIDIA 和 AMD 通用。
+
+安装
+
+1. 退出 Veyra。打开原版文件夹，先找 app。如果没有，请进 versions 下的 2.2.6 文件夹。
+   找到 veyra_qml_ui.exe 和 package-manifest.json 在一起的文件夹。保留原来的启动器 Veyra.exe。
+2. 把原有的 veyra_qml_ui.exe 复制到程序文件夹以外，留作还原。
+3. 将补丁里的 veyra_qml_ui.exe、libcrypto-3-x64.dll 和 OCapPatch 整个文件夹一起复制到第 1 步的位置。
+   确认替换 veyra_qml_ui.exe。如果是首次打补丁，却还要替换其他文件，请先核对版本和目录。
+4. 照常运行原版 Veyra.exe。在「设置 → 关于」确认版本为 @VERSION@。
+
+请勿将补丁装到旧版、独立采集预览版或版本不明的程序上。刚下载的原版可先运行一次，再退出并安装补丁。
+
+采集与 AI 增强
+
+原有的降噪、超分、补帧选项仍按显卡、驱动和原版组件决定是否可用。
+用 OCap V3 看 4K60 时，请连接 USB 3.x，在「采集卡」里选设备，手动选 3840×2160、60 或 59.94 帧、MJPEG，再点「连接并开始」。
+即使列表提示「不建议使用」，这一档也可以选 MJPEG。该格式需要解码，程序会自动选择解码路径。
+想先看低延迟效果，可以关闭补帧、超分和降噪。开启增强会增加处理时间。
+
+切回原版
+
+先退出 Veyra，把备份的 veyra_qml_ui.exe 复制回原位置。也可以从同版本的官方压缩包中重新取出这个文件。
+只有在本次新增、确认不再使用的情况下，才需移走 OCapPatch 和 libcrypto-3-x64.dll。请保留原版 runtime 和 runtime_local。
+官方更新可能替换补丁。升级后请使用与新版本匹配的补丁，切勿把旧版 EXE 覆盖到新版。
+
+这是未签名的第三方采集版。没有编入 PS5、Xbox、Moonlight 串流、原版 libass 字幕渲染或 Dolby Vision RPU 解析。
+需要这些功能时请切回原版。改动、构建与许可信息见 SOURCE.txt、source.zip 和 LICENSE。

@@ -1,8 +1,8 @@
 name: Windows standalone unit tests
 
 # Fast, SDK-free check on a clean Windows runner without Qt, FFmpeg, DLSS,
-# NVOF, CUDA, or libdovi. Builds the standalone CPU CTest targets plus the
-# YuvToLinearRgb HLSL variants (via the Windows SDK dxc.exe) and runs ctest.
+# NVOF, CUDA, or libdovi. Compile the capture and presentation GPU checks
+# and their DXIL here. Only the CPU suite runs on hosted workers.
 
 on:
   workflow_dispatch:
@@ -22,6 +22,11 @@ on:
       - 'include/veyra/gfx/EdidPeak.h'
       - 'tests/**'
       - 'shaders/YuvToLinearRgb.hlsl'
+      - 'shaders/ScaleBlit.hlsl'
+      - 'shaders/PresentBlit.hlsl'
+      - 'shaders/Lanczos2AA.hlsli'
+      - 'shaders/PresentationRotation.hlsli'
+      - 'shaders/PresentationAdaptiveWidth.hlsli'
       - 'shaders/ColorGrade.hlsli'
       - 'shaders/HdrColor.hlsli'
       - 'shaders/HdrToSdr.hlsli'
@@ -41,6 +46,11 @@ on:
       - 'include/veyra/gfx/EdidPeak.h'
       - 'tests/**'
       - 'shaders/YuvToLinearRgb.hlsl'
+      - 'shaders/ScaleBlit.hlsl'
+      - 'shaders/PresentBlit.hlsl'
+      - 'shaders/Lanczos2AA.hlsli'
+      - 'shaders/PresentationRotation.hlsli'
+      - 'shaders/PresentationAdaptiveWidth.hlsli'
       - 'shaders/ColorGrade.hlsli'
       - 'shaders/HdrColor.hlsli'
       - 'shaders/HdrToSdr.hlsli'
@@ -74,11 +84,12 @@ jobs:
             -DVEYRA_BUILD_QML_UI=OFF `
             -DVEYRA_BUILD_QT_PROBE=OFF
 
-      - name: Build standalone unit tests and YuvToLinearRgb shaders
+      - name: Build unit tests, capture and presentation shaders and GPU checks
         run: |
-          cmake --build out/build/x64-release --parallel --target `
+          cmake --build out/build/x64-release --parallel 2 --target `
             veyra_standalone_cpu_tests `
-            veyra_shader_yuv_to_rgb `
+            veyra_capture_sdr_gpu_tests `
+            veyra_present_scaling_tests `
             veyra_shader_p210_input
 
       - name: Run standalone CTest suite

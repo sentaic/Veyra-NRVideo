@@ -946,7 +946,8 @@ bool VideoPresenter::presentImpl(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRi
     // producing samples (not yet issued, failed, or a different curve scope) the
     // guard cannot have tripped, so allow.
     dims[18]=(doviExpansionActive&&doviGuardOverflow_==0)?1.0f:0.0f;
-    dims[19]=0.0f;
+    // During deferred resize the client and the actual render target may differ.
+    dims[19]=(bufferWidth==uint32_t(rc.right)&&bufferHeight==uint32_t(rc.bottom))?1.0f:0.0f;
     if(traceDovi){
         // Gated trace: proves the per-frame curve reached the blit constants.
         // Throttled like the source-side dovi-probe so a long file stays small.

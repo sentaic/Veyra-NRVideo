@@ -27,6 +27,7 @@ cbuffer PresentBlitConstants : register(b0)
     // own float4 because curve1.z carries the adaptive width ratio (a 2.2.2 feature)
     // and the expansion still needs both the master peak and its ceiling.
     float4 extras;  // x=DV master peak nits, y=DV expansion ceiling nits (0 while off)
+                    // z=DV expansion verdict, w=viewport matches the client
 };
 
 // Custom (完整 B): Dolby Vision per-pixel highlight expansion.
@@ -284,6 +285,21 @@ float4 HoldRinging(float4 value,float4 lo,float4 hi,float peak)
     return peak>1.0?clamp(value,lo,hi):value;
 }
 
+// Keep the texture requests independent. A tap with zero weight contributes
+// neither to the reconstruction nor to the HDR anti-ringing range.
+void AddMinifyTap(float2 pos,float w,bool center,inout float4 sum,inout float4 lo,
+                  inout float4 hi,inout float peak)
+{
+    const float4 c=sourceTex.SampleLevel(linearClamp,pos,0);
+    const bool active=w!=0.0;
+    sum+=select(active,c*w,0.0);
+    peak=max(peak,select(active,max(c.r,max(c.g,c.b)),0.0));
+    if(center){
+        lo=min(lo,select(active,c,1e30));
+        hi=max(hi,select(active,c,-1e30));
+    }
+}
+
 // 16 fetches for any shrink up to 2:1 (4K on a 1440p or 1080p screen).
 float4 MinifySampleFast(float2 p,float2 scale,float2 size)
 {
@@ -293,13 +309,8 @@ float4 MinifySampleFast(float2 p,float2 scale,float2 size)
     float4 sum=0,lo=1e30,hi=-1e30;float peak=0;
     [unroll]for(int j=0;j<4;++j){
         [unroll]for(int i=0;i<4;++i){
-            const float w=wx[i]*wy[j];
-            if(w!=0.0){
-                const float4 c=sourceTex.SampleLevel(linearClamp,(float2(px[i],py[j])+0.5)/size,0);
-                sum+=c*w;
-                peak=max(peak,max(c.r,max(c.g,c.b)));
-                if(i>=1&&i<=2&&j>=1&&j<=2){lo=min(lo,c);hi=max(hi,c);}
-            }
+            AddMinifyTap((float2(px[i],py[j])+0.5)/size,wx[i]*wy[j],
+                         i>=1&&i<=2&&j>=1&&j<=2,sum,lo,hi,peak);
         }
     }
     return HoldRinging(sum/(dot(wx,1.0)*dot(wy,1.0)),lo,hi,peak);
@@ -332,12 +343,7 @@ void MinifyRow8(float y,float wy,bool center,float4 px0,float4 px1,float4 wx0,fl
     if(wy==0.0)return;
     [unroll]for(int i=0;i<8;++i){
         const float w=(i<4?wx0[i]:wx1[i-4])*wy;
-        if(w!=0.0){
-            const float4 c=sourceTex.SampleLevel(linearClamp,(float2(i<4?px0[i]:px1[i-4],y)+0.5)/size,0);
-            sum+=c*w;
-            peak=max(peak,max(c.r,max(c.g,c.b)));
-            if(center&&i>=2&&i<=5){lo=min(lo,c);hi=max(hi,c);}
-        }
+        AddMinifyTap((float2(i<4?px0[i]:px1[i-4],y)+0.5)/size,w,center&&i>=2&&i<=5,sum,lo,hi,peak);
     }
 }
 
@@ -378,12 +384,14 @@ float4 MagnifySample(float2 p,int2 last)
     float4 result=0;
     float4 cMin=float4(1e30,1e30,1e30,1e30),cMax=float4(-1e30,-1e30,-1e30,-1e30);
     [unroll]for(int y=0;y<4;++y){
+        float4 row=0;
         [unroll]for(int x=0;x<4;++x){
             int2 q=clamp(base+int2(x-1,y-1),int2(0,0),last);
             float4 s=sourceTex.Load(int3(q,0));
-            result+=s*wx[x]*wy[y];
+            row+=s*wx[x];
             if((x==1||x==2)&&(y==1||y==2)){cMin=min(cMin,s);cMax=max(cMax,s);}
         }
+        result+=row*wy[y];
     }
     // Bound cubic lobes to the local 2x2 neighborhood captured above (-4 Loads).
     return clamp(result,cMin,cMax);
@@ -414,7 +422,10 @@ float4 psMain(VSOut input) : SV_Target
     bool outside=false;
     if(srcDims.w>0){
         float fit=min(dstDims.x/srcDims.x,dstDims.y/srcDims.y)*srcDims.w;
-        uv=(input.uv-.5)*dstDims.xy/(srcDims.xy*fit)+dstDims.zw;
+        // SV_Position gives exact half-pixel centers. Fall back to interpolated
+        // UVs if a resize is pending and the viewport has a different extent.
+        const float2 centered=extras.w>0 ? input.pos.xy-.5*dstDims.xy : (input.uv-.5)*dstDims.xy;
+        uv=centered/(srcDims.xy*fit)+dstDims.zw;
         outside=any(uv<0)||any(uv>1);
     }
     uint flags=uint(srcDims.z+0.5);
@@ -429,12 +440,15 @@ float4 psMain(VSOut input) : SV_Target
     const float2 size=float2(width,height);
     const float2 p=uv*size-0.5;
     const float2 dx=ddx(p),dy=ddy(p);
-    if(outside)return float4(0,0,0,(flags&256)?0:1);
+    const float4 bar=float4(0,0,0,(flags&256)?0:1);
+    // Keep both sides of a boundary quad active until after filtering. Some
+    // drivers otherwise misclassify the last rotated column as magnification.
+    const float2 scale=max(abs(dx),abs(dy));
+    if(outside && any(abs(p+.5-size*.5)>size*.5+scale))return bar;
     float4 color;
     if(flags&2){
         // Source texels per output pixel along each source axis (a quarter turn
         // swaps which screen axis drives which).
-        const float2 scale=max(abs(dx),abs(dy));
         const int2 last=int2(width,height)-1;
         color=all(scale<1.001)?MagnifySample(p,last):MinifySample(p,max(scale,1.0),size);
     }else color=sourceTex.SampleLevel(linearClamp,uv,0);
@@ -466,5 +480,5 @@ float4 psMain(VSOut input) : SV_Target
         const int2 p=int2(input.pos.xy);
         color.rgb=saturate(color.rgb+DitherOffset(uint2(p)));
     }
-    return color;
+    return select(outside,bar,color);
 }

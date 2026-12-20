@@ -112,6 +112,7 @@ struct View {
     double renderW = 0, renderH = 0;
     double cx = 0.5, cy = 0.5;
     float widthRatio = 1.0f;
+    float clientScale = 1.0f; // Simulate a resize before the buffer is replaced.
 };
 View fitView(int srcW, int srcH, int dstW, int dstH)
 {
@@ -526,9 +527,10 @@ struct Gpu {
         list->SetGraphicsRootSignature(root.Get());
         list->SetPipelineState(v.widthRatio != 1.0f ? adaptivePso.Get() : pso.Get());
         const double fit = std::min(v.dstW / v.renderW, v.dstH / v.renderH);
-        const float constants[20] = {float(v.renderW), float(v.renderH), flags, float(1.0 / fit),
-                                     float(v.dstW), float(v.dstH), float(v.cx), float(v.cy),
-                                     0, 0, 203, 0, 0, 0, v.widthRatio, 0};
+        const float constants[20] = {float(v.renderW) * v.clientScale, float(v.renderH) * v.clientScale, flags, float(1.0 / fit),
+                                     float(v.dstW) * v.clientScale, float(v.dstH) * v.clientScale, float(v.cx), float(v.cy),
+                                     0, 0, 203, 0, 0, 0, v.widthRatio, 0,
+                                     0, 0, 0, v.clientScale == 1.0f ? 1.0f : 0.0f};
         list->SetGraphicsRoot32BitConstants(0, 20, constants, 0);
         list->SetGraphicsRootDescriptorTable(1, srvHeap->GetGPUDescriptorHandleForHeapStart());
         list->SetGraphicsRootConstantBufferView(2, doviTable->GetGPUVirtualAddress());
@@ -690,6 +692,13 @@ void runChecks(Gpu& gpu)
     exactness(gpu, noise(3840, 2160, 7), View{1280, 720, 1280, 720}, "minify 3840x2160->1280x720", 8e-3, 1e-3);
     exactness(gpu, noise(3840, 2160, 11), View{640, 360, 640, 360}, "minify 3840x2160->640x360", 8e-3, 1e-3);
     exactness(gpu, noise(2560, 1440, 8), View{1920, 1080, 1920, 1080}, "minify 2560x1440->1920x1080", 8e-3, 1e-3);
+    {
+        const auto src = noise(3840, 2160, 15);
+        auto v = fitView(src.w, src.h, 1346, 698);
+        exactness(gpu, src, v, "4K window with narrow side bars", 8e-3, 1e-3);
+        v.clientScale = 0.5f;
+        exactness(gpu, src, v, "4K window during deferred resize", 8e-3, 1e-3);
+    }
     // Letterbox: bars stay exactly black, the picture maps like the app.
     {
         const auto src = noise(1920, 1080, 9);

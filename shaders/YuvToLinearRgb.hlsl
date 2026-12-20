@@ -66,17 +66,19 @@ float3 YuvToRgb(float y, float2 uv)
         return float3(yy+1.4746*vv,yy-0.164553*uu-0.571353*vv,yy+1.8814*uu);
     }
 
+    // Keep the multiply-add explicit. When the following encode is inlined
+    // the driver can otherwise round R/B differently at FP16 boundaries.
     if (colorParams0.y > 0.5) {
         // BT.709.
-        float r = yy + 1.5748 * vv;
+        float r = mad(1.5748, vv, yy);
         float g = yy - 0.1873 * uu - 0.4681 * vv;
-        float b = yy + 1.8556 * uu;
+        float b = mad(1.8556, uu, yy);
         return float3(r, g, b);
     }
     // BT.601.
-    float r = yy + 1.402 * vv;
+    float r = mad(1.402, vv, yy);
     float g = yy - 0.3441 * uu - 0.7141 * vv;
-    float b = yy + 1.772 * uu;
+    float b = mad(1.772, uu, yy);
     return float3(r, g, b);
 }
 
@@ -466,6 +468,19 @@ float3 ReconstructP7(float3 sig, uint2 tid, out int3 residualOut)
     return float3(clamp(hh, 0, maxOut)) / float(maxOut);
 }
 
+#ifdef VEYRA_CAPTURE_SDR
+// No intermediate consumer. Match the FP16 working texture's rounding in
+// registers, then write exactly one SDR encoding to the final RGBA8 surface.
+// The host admits only ungraded, sRGB-transfer, native-size NV12 captures.
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    if (any(tid.xy >= yuvDimensions.xy)) return;
+    const float3 rgb = saturate(YuvToRgb(lumaPlane[tid.xy], ReconstructChroma(tid.xy)));
+    const float3 linear709 = float3(SrgbDecode(rgb.r), SrgbDecode(rgb.g), SrgbDecode(rgb.b));
+    linearRgb[tid.xy] = float4(EncodeSdrOutput(f16tof32(f32tof16(linear709))), 1.0);
+}
+#else
 [numthreads(16, 16, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
@@ -553,3 +568,4 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     if(colorParams0.z<3.5&&colorFlags.x>0.5){ColorGradeParams grade={colorRow0,colorRow1,colorRow2,colorControls,colorFlags};rgb=ColorGradeApplyWithFlags(rgb,grade);}
     linearRgb[dispatchThreadId.xy] = float4(rgb, 1.0);
 }
+#endif

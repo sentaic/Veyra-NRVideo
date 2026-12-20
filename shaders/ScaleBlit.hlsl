@@ -59,8 +59,7 @@ void main(uint3 globalId : SV_DispatchThreadID)
         return;
     }
     if (encodeSrgb > 0.5) {
-        const float3 c = max(value.rgb, 0.0);
-        value.rgb = select(c <= 0.0031308, c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055) + OutputDither(outPos, ditherStep);
+        value.rgb = EncodeSdrOutput(value.rgb) + OutputDither(outPos, ditherStep);
     }
     if (encodeSrgb < -1.5) {
         outputTex[outPos] = float4(HdrDecodePq(value.rgb), value.a);

@@ -3334,6 +3334,22 @@ void EnhanceGraph::setNrReuseLevel(unsigned level)
             nrReuseScheduler_.level(),NrReuseScheduler::framesPerReuse(nrReuseScheduler_.level()),previous));
 }
 
+// Only a native-sized live graph with an empty effect list can give up the
+// linear intermediate. Recheck after live changes (grades, FG, motion, HUD).
+bool EnhanceGraph::canFuseCaptureSdr() const
+{
+    return desc_.liveSource && !desc_.stillImage && desc_.fixedExecutionPlan &&
+        desc_.fixedExecutionPlan->stepCount == 0 && !desc_.rgbInput && !desc_.yuy2Input &&
+        !desc_.packedInput && !desc_.p210Input && !desc_.wideYuvInput() &&
+        !desc_.hdrOutput && !desc_.videoDenoiseEnabled && !videoHdrBackend_ &&
+        srcRgba_ && workRgba_.Get() == srcRgba_.Get() && srcW_ == workW_ && srcH_ == workH_ &&
+        !srEnabled_ && !nrEnabled_ && !fgEnabled_ && !presentSinkFg() && !nvofStandalone_ &&
+        !dlaaRequested() && !smartSrAuto_ && !borderGuard_ && !hudProtect_ && !subtitleHold_ &&
+        !desc_.writesProtectedOutput() && !hudDetectionSource_[0] && !hudDetectionSource_[1] &&
+        !beautyNodesActive_ && !slotPassesActive() &&
+        !colorGradeActive() && !preGradeRgba_ && outputDitherStep() == 0.0f;
+}
+
 bool EnhanceGraph::createComputePasses()
 {
     std::vector<uint8_t> cs;
@@ -3422,6 +3438,16 @@ bool EnhanceGraph::createComputePasses()
     // extraSrvCount covers t8..t14: the five colour-grade tables plus the three
     // Dolby Vision profile 7 enhancement layer planes (luma, chroma, curve).
     if (!yuvPass_.loadShader(desc_.p210Input?"P210ToLinearRgb.dxil":"YuvToLinearRgb.dxil", cs) || !yuvPass_.create(context_.device(), cs, 16, 2, ingressUavCount, 12+kColorGradeConstantCount+kDolbyVisionP5ConstantCount, 7)) return false;
+    captureSdrPass_ = {};
+    if (canFuseCaptureSdr()) {
+        // Keep the two-pass PSO available for comparisons and changes in frame
+        // metadata. Older shader folders can still preview through that path.
+        if (!captureSdrPass_.loadShader("CaptureSdr.dxil", cs) ||
+            !captureSdrPass_.create(context_.device(), cs, 4, 2)) {
+            captureSdrPass_ = {};
+            log::warn("graph", "fused capture shader unavailable, using linear intermediate");
+        }
+    }
     const char* rgbShader=desc_.packedInput==8?"Y210ToLinearRgb.dxil":
         desc_.packedInput?"PackedCaptureToLinear.dxil":desc_.yuy2Input?"Yuy2ToLinear.dxil":"RgbToLinear.dxil";
     if((desc_.rgbInput||desc_.yuy2Input||desc_.packedInput)&&(!rgbPass_.loadShader(rgbShader,cs)||!rgbPass_.create(context_.device(),cs,12,1,ingressUavCount,(desc_.packedInput?12:8)+kColorGradeConstantCount,4)))return false;
@@ -3800,6 +3826,12 @@ bool EnhanceGraph::createViews()
     }
     if (viewsTex) stagedSrv(lumaTex_.Get(), desc_.wideYuvInput()?DXGI_FORMAT_R16_UNORM:DXGI_FORMAT_R8_UNORM, yuvPass_, 0);
     if (viewsTex) stagedSrv(chromaTex_.Get(), desc_.wideYuvInput()?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R8G8_UNORM, yuvPass_, 1);
+    if (captureSdrPass_.heap) {
+        stagedSrv(lumaTex_.Get(), DXGI_FORMAT_R8_UNORM, captureSdrPass_, 0);
+        stagedSrv(chromaTex_.Get(), DXGI_FORMAT_R8G8_UNORM, captureSdrPass_, 1);
+        for (UINT p = 0; p < 2; ++p)
+            makeUav(context_.device(), videoFrame_[p].Get(), outputFormat(), cpu(captureSdrPass_, 2 + p));
+    }
     if (viewsUav) {
         makeUav(context_.device(), srcRgba_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(yuvPass_, 2));
         if(preGradeRgba_)makeUav(context_.device(),preGradeRgba_.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT,cpu(yuvPass_,3));
@@ -4731,7 +4763,17 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     cpuTrace.mark("upload");
     if(previewCheckpoint&&!reset)previewCheckpoint();
 
-    // 2. YUV -> RGBA16F.
+    // 2. NV12 preview without linear consumers may go straight to RGBA8.
+    // The upload, cadence analysis, slot lifetime and presentation fences
+    // remain identical. Never use a previous frame's decision across a reset.
+    const bool directCapture = captureSdrPass_.pso && !captureWarmup && !retainReferences &&
+        !pausedResidualRefresh && frame->format == AV_PIX_FMT_NV12 && !nv12Texture &&
+        !doviElFrame_ && !p7Ready_ && !resolved.dolbyVisionP5.active && !resolved.isHdrPath() &&
+        resolved.primaries != ColorPrimaries::BT2020 && workingTransferCode(resolved) == 1 &&
+        (resolved.matrix == YuvMatrix::BT601 || resolved.matrix == YuvMatrix::BT709) &&
+        canFuseCaptureSdr();
+    if (captureSdrPass_.pso && !captureWarmup && (reset || !realFrameIndex_))
+        log::info("graph", directCapture ? "NV12 capture -> SDR: fused" : "NV12 capture -> SDR: linear intermediate");
     if(colorActive_&&colorDirty_&&!uploadColorTables(list,slot))return false;
     auto convertInput=[&](bool grade, ID3D12Resource* target, UINT uavSlot){
     tracker_.transition(list, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -4809,7 +4851,11 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             stager_.stageSrv(elCurveTexture_.Get(), &elCurveSrvDesc, yuvPass_.heap.Get(), 14);
             p7Bound = true;
         }
-        yuvPass_.bind(list, constants, gpuHandleOf(yuvPass_, nv12Texture ? 3 + parity * 2 : 0).ptr, gpuHandleOf(yuvPass_, 2+uavSlot).ptr,gpuHandleOf(yuvPass_,8).ptr);
+        if (directCapture)
+            captureSdrPass_.bind(list, constants, gpuHandleOf(captureSdrPass_, 0).ptr,
+                                 gpuHandleOf(captureSdrPass_, 2 + parity).ptr);
+        else
+            yuvPass_.bind(list, constants, gpuHandleOf(yuvPass_, nv12Texture ? 3 + parity * 2 : 0).ptr, gpuHandleOf(yuvPass_, 2+uavSlot).ptr,gpuHandleOf(yuvPass_,8).ptr);
         {
             static unsigned p7BoundCount = 0;
             const unsigned before = p7BoundCount;
@@ -4856,7 +4902,10 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             tracker_.transition(list,beautyOriginal_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
     }
-    if(preGradeRgba_&&!colorActive_)convertInput(false,preGradeRgba_.Get(),1);
+    if (directCapture) {
+        convertInput(false, videoFrame_[parity].Get(), 0);
+        tracker_.transition(list, videoFrame_[parity].Get(), D3D12_RESOURCE_STATE_COMMON);
+    } else if(preGradeRgba_&&!colorActive_)convertInput(false,preGradeRgba_.Get(),1);
     else if(!ungradedReadyInSrc||colorActive_)convertInput(colorActive_,srcRgba_.Get(),0);
     // A failure only drops the effects (logged once); the graded picture continues.
     if(colorActive_)(void)colorDetail_.run(list,tracker_,srcRgba_.Get(),desc_.color,desc_.hdrWorking());
@@ -4873,7 +4922,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(list,srcRgba_.Get(),D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyResource(srcRgba_.Get(),colorScratch_[0].Get());
     }
-    tracker_.transition(list, srcRgba_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (!directCapture) tracker_.transition(list, srcRgba_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if(gpuRgb)tracker_.transition(list,hardwareSurface->texture,D3D12_RESOURCE_STATE_COMMON);
     if (nv12Texture != nullptr) {
         tracker_.transition(list, nv12Texture, D3D12_RESOURCE_STATE_COMMON);
@@ -6175,7 +6224,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         gpuTimer_.mark(list,GpuStage::VideoHdr,true);
     }
     // 5. Working frame -> SDR RGBA8 / HDR10 videoFrame[parity] (skipped when fused into final NR composite).
-    if(!fuseFinalNrOutput){
+    if(!fuseFinalNrOutput && !directCapture){
         const UINT srcSlot = videoHdrBackend_?20:2;
         const UINT uavSlot = 3 + parity;
         tracker_.queueTransition(list, tailColorOutput_?tailColorOutput_:(nrEnabled_ && nrCreated() && desc_.finalNrAfterSr()) ? residualRgba_.Get() : (preNrColorOutput_?preNrColorOutput_:workRgba_.Get()),
@@ -7438,6 +7487,7 @@ void EnhanceGraph::shutdown()
     blitPass_ = ComputePass{};hdrVideoSrPass_={};srPrescalePass_={};workReducePass_={};srResolvePass_={};firstSrRestorePass_={};smartSrPass_={};
     smartSrProbeReducePass_={};smartSrProbeResidualPass_={};
     yuvPass_ = ComputePass{};
+    captureSdrPass_ = ComputePass{};
     for(auto i=additionalColorInstances_.rbegin();i!=additionalColorInstances_.rend();++i)i->reset();
     for(auto i=nodeColorInstances_.rbegin();i!=nodeColorInstances_.rend();++i)i->reset();
     nodeColorOutputs_={};tailColorActiveCount_=preNrColorActiveCount_=preSrColorActiveCount_=interNrColorActiveCount_=sourcePostColorActiveCount_=0;

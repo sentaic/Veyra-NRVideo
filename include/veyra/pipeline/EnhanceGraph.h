@@ -1107,6 +1107,7 @@ private:
     bool ampereSpoofed_ = false;
     std::unique_ptr<ngx::FgCompatibilitySession> fgCompatibility_;
     bool createComputePasses();
+    bool canFuseCaptureSdr() const;
 
     gfx::D3D12DeviceContext& context_;
     gfx::CommandSlotRing* ring_;
@@ -1241,6 +1242,7 @@ private:
     std::vector<uint8_t> nv12Buf_;
 
     ComputePass yuvPass_, encPass_, decPass_, blitPass_, uploadPass_, densifyPass_;
+    ComputePass captureSdrPass_;
     ComputePass amdHdrEncodePass_, amdHdrRestorePass_;
     float toneMapPeakNits_=0; // latched per graph/source; never varies with frame brightness
     ComputePass rgbPass_,hdrVideoSrPass_;

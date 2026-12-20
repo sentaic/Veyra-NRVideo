@@ -6,6 +6,10 @@ float3 HdrTo2020(float3 c) {
 float3 HdrTo709(float3 c) {
     return mul(float3x3(1.660491,-.587641,-.072850,-.124550,1.132900,-.008349,-.018151,-.100579,1.118730),c);
 }
+float3 EncodeSdrOutput(float3 linear709) {
+    const float3 c = max(linear709, 0.0);
+    return select(c <= 0.0031308, c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
 float3 HdrEncodePq(float3 linear709) {
     float3 p=pow(saturate(HdrTo2020(linear709)*(.008)),2610.0/16384.0);
     return pow((3424.0/4096.0+(2413.0/128.0)*p)/(1+(2392.0/128.0)*p),2523.0/32.0);

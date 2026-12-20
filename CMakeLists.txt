@@ -495,6 +495,7 @@ endif()
 
 # YUV→RGB shader is shared between the media pipeline and the harness.
 veyra_add_compute_shader(veyra_shader_yuv_to_rgb YuvToLinearRgb)
+veyra_add_compute_shader_variant(veyra_shader_capture_sdr YuvToLinearRgb CaptureSdr VEYRA_CAPTURE_SDR)
 veyra_add_compute_shader_variant(veyra_shader_p210_input YuvToLinearRgb P210ToLinearRgb VEYRA_P210)
 veyra_add_compute_shader(veyra_shader_rgb_to_linear RgbToLinear)
 veyra_add_compute_shader(veyra_shader_color_grade ColorGradePass)
@@ -508,6 +509,14 @@ veyra_add_compute_shader_variant(veyra_shader_y210_input PackedCaptureToLinear Y
 add_dependencies(veyra_shader_rgb_to_linear veyra_shader_yuy2_to_linear)
 # ScaleBlit: working frame -> swapchain backbuffer (Phase 6 present path).
 veyra_add_compute_shader(veyra_shader_scale_blit ScaleBlit)
+
+# On-demand GPU comparison, independent of Qt, FFmpeg and proprietary SDKs.
+add_executable(veyra_capture_sdr_gpu_tests EXCLUDE_FROM_ALL tests/integration/CaptureSdrGpuTests.cpp)
+veyra_apply_warnings(veyra_capture_sdr_gpu_tests)
+target_compile_features(veyra_capture_sdr_gpu_tests PRIVATE cxx_std_20)
+target_compile_options(veyra_capture_sdr_gpu_tests PRIVATE /utf-8)
+target_link_libraries(veyra_capture_sdr_gpu_tests PRIVATE veyra_gfx)
+add_dependencies(veyra_capture_sdr_gpu_tests veyra_shader_capture_sdr veyra_shader_yuv_to_rgb veyra_shader_scale_blit)
 # Smart SR: descale (inverse of a source's own bilinear upscale) and render detection probes.
 veyra_add_compute_shader(veyra_shader_smart_sr_reduce SmartSrReduce)
 veyra_add_compute_shader(veyra_shader_smart_sr_probe_reduce SmartSrProbeReduce)
@@ -943,7 +952,7 @@ if(TARGET veyra_ngx AND TARGET veyra_nvof AND VEYRA_FFMPEG_ROOT)
   target_include_directories(veyra_pipeline PRIVATE ${FFMPEG_INCLUDE_DIRS})
   target_link_libraries(veyra_pipeline PRIVATE veyra_ngx veyra_nvof ${FFMPEG_LIBRARIES})
   add_dependencies(veyra_pipeline
-    veyra_shader_yuv_to_rgb veyra_shader_rgb_to_linear veyra_shader_parity_encode
+    veyra_shader_yuv_to_rgb veyra_shader_capture_sdr veyra_shader_rgb_to_linear veyra_shader_parity_encode
     veyra_shader_parity_decode veyra_shader_scale_blit veyra_shader_nis veyra_shader_smart_sr_reduce veyra_shader_smart_sr_probe_reduce veyra_shader_smart_sr_probe_residual
     veyra_shader_hdr_amd_nr_encode veyra_shader_hdr_amd_nr_restore
     veyra_shader_nv12_upload veyra_shader_nvof_densify veyra_shader_packed_capture veyra_shader_p210_input veyra_shader_y210_input

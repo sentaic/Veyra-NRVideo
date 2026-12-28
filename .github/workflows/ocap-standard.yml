@@ -1,0 +1,100 @@
+name: OCap standard portable packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/fast-mjpeg-parallel]
+    paths:
+      - '.github/workflows/ocap-standard.yml'
+      - 'scripts/ocap/standard/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocap-standard-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VCPKG_COMMIT: 30ef65cad98f08e7197c9a1656fbd871bcb72f2d
+  VCPKG_DISABLE_METRICS: '1'
+  VCPKG_MAX_CONCURRENCY: '2'
+  CMAKE_BUILD_PARALLEL_LEVEL: '2'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  build:
+    if: github.repository == 'sentaic/Veyra-NRVideo' && github.ref == 'refs/heads/feat/fast-mjpeg-parallel'
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+
+      - name: Prepare the upstream FFmpeg overlay and toolchain keys
+        run: |
+          git init -q C:\v
+          git -C C:\v remote add origin https://github.com/microsoft/vcpkg.git
+          git -C C:\v fetch -q --depth 1 origin $env:VCPKG_COMMIT
+          git -C C:\v -c advice.detachedHead=false checkout -q FETCH_HEAD
+          C:\v\bootstrap-vcpkg.bat -disableMetrics
+          python -m pip install --only-binary=:all: uv==0.11.26
+          uv run --no-project python scripts/ci/make-ffmpeg-overlay.py C:\v . C:\vcpkg-overlay
+          $all = (Get-ChildItem C:\vcpkg-overlay -Recurse -File | Sort-Object FullName | Get-FileHash | ForEach-Object Hash) -join ''
+          $compiler = (Get-FileHash -LiteralPath (Get-Command cl.exe).Source).Hash
+          $inputs = $all, $compiler, $env:VCToolsVersion, $env:WindowsSDKVersion -join '|'
+          "VCPKG_INPUT_HASH=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($inputs))))" >> $env:GITHUB_ENV
+
+      - name: Restore static dependencies
+        id: static
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: C:\static-cache
+          key: ocap-static-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_INPUT_HASH }}-${{ hashFiles('scripts/ocap/standard/triplets/**','scripts/xbox/vcpkg-overlay/**') }}-1
+
+      - name: Build release-only libraries for GameSub, Xbox, Moonlight and PS5
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,C:\static-cache,readwrite
+        run: |
+          New-Item -ItemType Directory -Force C:\static-cache | Out-Null
+          C:\v\vcpkg.exe install --classic --clean-after-build --triplet=ocap-static `
+            "--overlay-triplets=$PWD/scripts/ocap/standard/triplets" `
+            "--overlay-ports=$PWD/scripts/xbox/vcpkg-overlay" `
+            libass 'libdatachannel[srtp]' nlohmann-json webview2 openssl opus sdl3 json-c libevent miniupnpc
+
+      - name: Save static dependencies
+        if: steps.static.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: C:\static-cache
+          key: ${{ steps.static.outputs.cache-primary-key }}
+
+      - name: Restore patched FFmpeg
+        id: media
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: C:\vcache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_INPUT_HASH }}-v2
+
+      - name: Build FFmpeg 9.0.2 with the three Veyra patches
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,C:\vcache,readwrite
+        run: |
+          New-Item -ItemType Directory -Force C:\vcache | Out-Null
+          C:\v\vcpkg.exe install --classic --overlay-ports=C:\vcpkg-overlay --clean-after-build `
+            'ffmpeg[core,avcodec,avformat,avfilter,swresample,swscale,dav1d,zlib]:x64-windows'
+
+      - name: Save patched FFmpeg
+        if: steps.media.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: C:\vcache
+          key: ${{ steps.media.outputs.cache-primary-key }}

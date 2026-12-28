@@ -1,0 +1,72 @@
+name: Publish OCap portable ZIPs
+
+# Publishing is opt-in. A release commit names both the completed run and
+# its exact source revision, and may only change the publication files.
+on:
+  push:
+    branches: [feat/fast-mjpeg-parallel]
+    paths:
+      - '.github/workflows/ocap-publish.yml'
+      - 'scripts/ocap/publish/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocap-publish
+  cancel-in-progress: false
+
+env:
+  OCAP_VERSION: '2.2.7-OCap.1'
+  BUILD_RUN: '52358578595'
+  BUILD_SHA: '91c19b2ac9be35abfa994addb6b035f327398663'
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'sentaic/Veyra-NRVideo' && github.ref == 'refs/heads/feat/fast-mjpeg-parallel' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, '发布 OCap '))
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: read
+    defaults:
+      run:
+        shell: pwsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+      - name: Bind to a successful build of this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $r = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
+          if ($r.conclusion -ne 'success' -or $r.head_sha -ne $env:BUILD_SHA -or
+              $r.path -ne '.github/workflows/ocap-standard.yml' -or
+              $r.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or $r.head_branch -ne $env:GITHUB_REF_NAME) {
+            throw 'Expected the pinned successful OCap build'
+          }
+          git fetch -q --no-tags --depth=1 origin $env:BUILD_SHA
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD_RUN }}
+          name: ocap-standard-core
+          path: C:\ocap\compiled
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+      - name: Assemble each GPU edition from its own upstream portable package
+        run: |
+          python -m pip install --only-binary=:all: uv==0.11.26
+          uv venv C:\ocap\publish-env --python 3.12
+          C:\ocap\publish-env\Scripts\python.exe scripts/ocap/publish/assemble.py
+      - name: Upload to a draft and publish the complete pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: C:\ocap\publish-env\Scripts\python.exe scripts/ocap/publish/publish.py

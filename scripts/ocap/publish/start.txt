@@ -1,0 +1,21 @@
+Veyra @VERSION@  ·  @GPU@  ·  Windows x64
+OCap 采集增强版  /  OCap capture edition
+
+请完整解压到新目录，运行本文件旁的 Veyra.exe。请勿覆盖旧版目录。
+如需迁移设置、预设和 LUT，退出旧版后，将原目录的 runtime_local/user-data-2.0.0 和
+runtime_local/luts 复制到新目录的相同位置。已有 GameSub 字幕库可复制到 Veyra.exe 旁。
+
+在「采集卡」选择设备、分辨率和帧率。设备支持时，选择 MJPEG 即可使用并行解码。
+OCap 版本请从下面的发布页下载。使用应用内更新会转到上游发布版本。
+
+Extract the complete archive into a new folder. Run Veyra.exe next to this file.
+To migrate settings, presets and LUTs, close the previous version and copy
+runtime_local/user-data-2.0.0 and runtime_local/luts to the same paths here.
+If you already have GameSub subtitle libraries, copy GameSub beside Veyra.exe.
+
+Choose your capture device, resolution and frame rate. Select MJPEG when available.
+Download OCap updates from the fork below. The built-in updater follows upstream releases.
+
+https://github.com/sentaic/Veyra-NRVideo/releases
+Based on Veyra 2.2.7 by Likely7 and contributors. The OCap fork modifies the player and shaders.
+See app/OCap-build.json, app/LICENSE, app/NOTICE.md, app/THIRD_PARTY_NOTICES.md and app/licenses.

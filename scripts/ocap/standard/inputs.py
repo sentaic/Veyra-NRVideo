@@ -89,26 +89,30 @@ def setup_capture():
                ROOT / "mw.zip", "b463ee004050c05f06bd2a0ba0b906c2ca4d5d4d65f57d4e9da57e00b2096c5a")
     with zipfile.ZipFile(mw) as src:
         installer = src.extract("trunk/Build/Output/MWCaptureSDK.exe", ROOT)
-    execute(extractor, "-q", "-d", ROOT / "mw", "-I", "app/SDKv3/Include", installer)
+    # innoextract matches the native Windows paths recorded in the installer.
+    execute(extractor, "-q", "-d", ROOT / "mw", "-I", r"app\SDKv3\Include", installer)
     check((ROOT / "mw/app/SDKv3/Include/LibMWCapture/MWCapture.h").is_file(), "Missing Magewell headers")
 
 
 def setup_dml():
     for package, version, dest, include, header, expected in [
         ("microsoft.ml.onnxruntime.directml", "1.24.4", "ort", "build/native/include/",
-         "dml_provider_factory.h", "e0bf35c3a45df1e41aa3659d8502ca525a669134c0f537a549ff555ae8c12261"),
+         "dml_provider_factory.h", "6633b2bf8f79be17d55e84c9a76bad4729fc8abd53148bc28f407d24ff106460"
+         "574b4a05c7e958ed9099a927675528505fa12dc588b64f754eb585dc9814d5e0"),
         ("microsoft.ai.directml", "1.15.4", "dml", "include/",
-         "DirectML.h", "3daeed73aa64905c07b6f5394c7b45eabf0ac17bbca54b1584c871e03e4f54ad"),
+         "DirectML.h", "fde767f56904abc90fd53f65d8729c918ab7f6e3c5e1ecdd479908fc02b4535c"
+         "f2b0860f7ab2acb9b731d6cb809b72c3d5d4d02853fb8f5ea022a47bc44ef285"),
     ]:
         file = fetch(f"https://api.nuget.org/v3-flatcontainer/{package}/{version}/{package}.{version}.nupkg",
                      ROOT / (dest + ".nupkg"))
+        check(digest(file, "sha512") == expected, "Incorrect NuGet input: " + package)
         target = ROOT / "ort-dml" / dest / include
         target.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(file) as src:
             for info in src.infolist():
                 if info.filename.lower().startswith(include) and info.filename.lower().endswith(".h"):
                     (target / Path(info.filename).name).write_bytes(src.read(info))
-        check(digest(target / header) == expected, "Incorrect DirectML header: " + header)
+        check((target / header).is_file(), "Missing DirectML header: " + header)
 
 
 def setup_dovi():

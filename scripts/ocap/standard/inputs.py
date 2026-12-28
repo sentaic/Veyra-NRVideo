@@ -54,13 +54,16 @@ def checkout(url, commit, path, *, sparse=None, modules=False):
     execute("git", "init", "-q", path)
     git = ["git", "-C", path]
     execute(*git, "config", "core.autocrlf", "false")
+    # The hosted Windows image allows symlink creation. Chiaki has directory
+    # symlinks for Switch resources, which must remain Git link text during staging.
+    execute(*git, "config", "core.symlinks", "false")
     execute(*git, "remote", "add", "origin", url)
     if sparse:
         execute(*git, "sparse-checkout", "set", "--cone", sparse)
     execute(*git, "fetch", "--depth", "1", *(["--filter=blob:none"] if sparse else []), "origin", commit)
     execute(*git, "-c", "advice.detachedHead=false", "checkout", "-q", commit)
     if modules:
-        execute(*git, "-c", "core.autocrlf=false", "submodule", "update", "--init",
+        execute(*git, "-c", "core.symlinks=false", "submodule", "update", "--init",
                 "--recursive", "--depth", "1", "--jobs", "2", timeout=720)
 
 
@@ -72,7 +75,7 @@ def setup_streams():
     checkout(ps["chiaki_repository"], ps["chiaki_commit"], pristine, modules=True)
     # A separate worktree copy preserves the pristine gitlinks required by the verifier.
     import shutil
-    shutil.copytree(pristine, patched)
+    shutil.copytree(pristine, patched, symlinks=True)
     for patch in sorted((PROJECT / "scripts/remoteplay/patches").glob("*.patch")):
         execute("git", "-C", patched, "apply", patch)
 

@@ -210,10 +210,15 @@ jobs:
               throw "QML deployment is missing $file"
             }
           }
-          # Stage dynamically linked OpenSSL 3 runtime DLLs copied beside veyra_qml_ui (CMake veyra_openssl_runtime, e77df27).
+          # Only require libcrypto when the player actually imports it. CMake stages
+          # the DLLs from the OpenSSL installation used to link the player.
+          $imports = dumpbin /nologo /dependents C:\b\veyra_qml_ui.exe
           foreach ($osslDll in 'libcrypto-3-x64.dll', 'libssl-3-x64.dll') {
             $osslSrc = Join-Path C:\b $osslDll
-            if (-not (Test-Path -LiteralPath $osslSrc -PathType Leaf)) { continue }
+            if (-not (Test-Path -LiteralPath $osslSrc -PathType Leaf)) {
+              if ($imports.Trim() -contains $osslDll) { throw "Missing imported OpenSSL runtime: $osslDll" }
+              continue
+            }
             $osslDst = Join-Path $stage $osslDll
             $srcHash = (Get-FileHash -LiteralPath $osslSrc -Algorithm SHA256).Hash.ToLowerInvariant()
             if (Test-Path -LiteralPath $osslDst -PathType Leaf) {
